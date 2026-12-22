@@ -1,0 +1,104 @@
+diff -ruN a/src/measure.rs b/src/measure.rs
+--- a/src/measure.rs	2026-12-21 09:17:35
++++ b/src/measure.rs	2026-12-21 09:17:35
+@@ -3,7 +3,9 @@
+ //! grey. A host stores the result with the photo's settings, so every render of it (a draft, a
+ //! zoomed window, a full-size export) converts with the same numbers.
+ 
+-use crate::{Analysis, Converter, Encoding, Params, Tone, ValueHistogram, color};
++use crate::{Analysis, Converter, Encoding, Params, Tone, color};
++#[cfg(doc)]
++use crate::ValueHistogram;
+ 
+ /// How a scan is measured.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -66,27 +68,35 @@
+     }
+     let area = (x1 - x0).saturating_mul(y1 - y0);
+     let step = (libm::ceil(libm::sqrt(area as f64 / o.max_samples.max(1) as f64)) as usize).max(1);
+-    // The histogram is binned on the sRGB-encoded values, which spread the dense end (the
+-    // highlights, near 0 in linear light) over many more bins than a linear scale would.
+-    let mut hist = ValueHistogram::new();
++    // The samples are taken on the sRGB-encoded values, which spread the dense end (the
++    // highlights, near 0 in linear light) over many more steps than a linear scale would.
++    //
++    // CedarLabs: each quantile is the exact sample of its rank, not the lower edge of its bin in a
++    // 1024-bin histogram ([`ValueHistogram`]). A bin is about 7 % of the value at a linear 0.001 (the
++    // dense end of a colour negative's blue, or an underexposed scan), and the measured white point
++    // of such a channel came out up to that much too dense.
++    let mut samples: [Vec<f32>; 3] = Default::default();
+     for y in (y0..y1).step_by(step) {
+         for x in (x0..x1).step_by(step) {
+             if let Some(p) = pixels.get(y * w + x) {
+-                hist.push(Encoding::Srgb.encode3(*p));
++                for (s, v) in samples.iter_mut().zip(Encoding::Srgb.encode3(*p)) {
++                    s.push(unit(v));
++                }
+             }
+         }
+     }
+-    if hist.count() == 0 {
++    if samples[0].is_empty() {
+         return Err("no pixels to measure".into());
+     }
+-    let q = |ch: usize, frac: f32| hist.quantile(ch, frac).map(color::srgb_decode).ok_or_else(|| "empty histogram".to_string());
+     let mut m = Measurement { base: [0.0; 3], black: [0.0; 3], white: [0.0; 3], balance: [1.0; 3] };
+     let mut median = [0.0; 3];
+     for (ch, med) in median.iter_mut().enumerate() {
+-        m.base[ch] = q(ch, 1.0 - o.base_clip.clamp(0.0, 0.5))?;
+-        m.black[ch] = q(ch, 1.0 - o.black_clip.clamp(0.0, 0.5))?;
+-        m.white[ch] = q(ch, o.white_clip.clamp(0.0, 0.5))?;
+-        *med = q(ch, 0.5)?;
++        let s = &mut samples[ch];
++        let mut q = |frac: f32| color::srgb_decode(rank_quantile(s, frac));
++        m.base[ch] = q(1.0 - o.base_clip.clamp(0.0, 0.5));
++        m.black[ch] = q(1.0 - o.black_clip.clamp(0.0, 0.5));
++        m.white[ch] = q(o.white_clip.clamp(0.0, 0.5));
++        *med = q(0.5);
+         if m.white[ch] >= m.black[ch] {
+             return Err("the scan has no tonal range between black and white (a flat image, or the border leaves too little)".into());
+         }
+@@ -97,6 +107,18 @@
+     Ok(m)
+ }
+ 
++/// CedarLabs: the value a histogram bins a sample at, 0..1 (not a number: 0), as [`ValueHistogram`] does.
++fn unit(v: f32) -> f32 {
++    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
++}
++
++/// CedarLabs: the `ceil(q·n)`-th smallest of `v` (at least the first): the rank whose bin
++/// [`ValueHistogram::quantile`] gives, taken exactly. `v` is not empty; its order changes.
++fn rank_quantile(v: &mut [f32], q: f32) -> f32 {
++    let k = (libm::ceil(f64::from(q.clamp(0.0, 1.0)) * v.len() as f64).max(1.0) as usize).min(v.len()) - 1;
++    *v.select_nth_unstable_by(k, f32::total_cmp).1
++}
++
+ /// Per-channel gammas that bring each channel's median positive to the geometric mean of the
+ /// three: the scene averages grey, black and white stay put.
+ fn neutral_balance(m: &Measurement, median: [f32; 3]) -> [f32; 3] {
+@@ -119,6 +141,11 @@
+ 
+     /// A synthetic negative: a log ramp of scene exposures across the width, with a cast in the
+     /// blue mid-tones the neutral balance should take out, framed by a border of film base.
++    ///
++    /// CedarLabs: the cast was the blue scaled by 0.8, a constant density that the measured black
++    /// and white points take out exactly; it only got a balance from the histogram's bins. Here
++    /// the blue runs through the same stops on a bent ramp: its ends are the others', its
++    /// mid-tones are not.
+     fn scan(w: usize, h: usize) -> Vec<[f32; 3]> {
+         let mut px = Vec::with_capacity(w * h);
+         for y in 0..h {
+@@ -127,7 +154,11 @@
+                 let s = x as f32 / (w - 1) as f32;
+                 let e = libm::exp2f(s * RANGE_STOPS);
+                 px.push(if inside {
+-                    [film::transmittance(e, BASE[0]), film::transmittance(e, BASE[1]), film::transmittance(e, BASE[2]) * 0.8]
++                    [
++                        film::transmittance(e, BASE[0]),
++                        film::transmittance(e, BASE[1]),
++                        film::transmittance(libm::exp2f(libm::powf(s, 1.3) * RANGE_STOPS), BASE[2]),
++                    ]
+                 } else {
+                     BASE
+                 });

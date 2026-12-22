@@ -1,0 +1,15 @@
+[package]
+name = "cedar-library"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+cedar-develop = { path = "../cedar-develop" }
+cedar-engine = { path = "../cedar-engine" }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+# La misma que ya usan cedar-engine y cedar-develop: la propiedad de la interpretación compartida (DT023).
+proptest = "1.12.0"

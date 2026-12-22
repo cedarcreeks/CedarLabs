@@ -1,0 +1,21 @@
+language = "C"
+include_guard = "CEDAR_BRIDGE_H"
+cpp_compat = true
+documentation = true
+documentation_style = "c99"
+style = "type"
+usize_is_size_t = true
+header = """/*
+ * cedar_bridge.h — la frontera C del motor de CedarLabs.
+ * GENERADO por cbindgen desde engine/crates/cedar-bridge/src/lib.rs: no se edita a mano.
+ * Regenerar: CEDAR_REGENERAR_CABECERA=1 cargo test -p cedar-bridge --test cabecera
+ * Contrato (propiedad, hilos, errores): docs/FFI_CONTRACT.md
+ */"""
+sys_includes = ["stdbool.h", "stddef.h", "stdint.h"]
+no_includes = true
+
+[export]
+include = ["CedarImageBuffer"]
+
+[enum]
+rename_variants = "ScreamingSnakeCase"

@@ -1,0 +1,97 @@
+<p align="center"><img src="brand/png/icono_128.png" width="128" alt="CedarLabs"></p>
+
+<h1 align="center">CedarLabs</h1>
+<p align="center"><b>A film lab for your Mac.</b> Scan, convert and develop colour negative, black-and-white negative and
+slides, without ever touching the original.<br><sub>free and open source · beta · the app is in Spanish for now</sub></p>
+
+<p align="center">
+  <a href="https://github.com/cedarcreeks/CedarLabs/releases/latest/download/CedarLabs.dmg"><b>⬇ Download CedarLabs for Mac</b></a>
+  &nbsp;·&nbsp; <a href="#install">How to install</a>
+  &nbsp;·&nbsp; <a href="#en-español">En español</a>
+</p>
+
+![The Darkroom: a photo, its histogram and the controls](docs/img/darkroom.jpg)
+
+## What it does
+
+- **Scan** with an Epson scanner, in the window of [CedarScan](https://github.com/cedarcreeks/CedarScan): positive preview,
+  frames found for you, 48 bits, straight into the roll.
+- **Organise** by rolls and frames, with several versions of a photo and settings copied across the roll.
+- **Convert** negatives by measuring the film base, once per frame or shared by the whole roll.
+- **Develop** with the tools of [Lightcraft](https://github.com/storytold/lightcraft) on the GPU: light, curves, colour,
+  grading, grain, detail, lens, crop and perspective. Every slider also moves with the arrow keys, for fine work.
+- **Presets**: Lightcraft's 41 and five of our own, and it opens and saves Lightroom presets (`.xmp`). A gallery shows what
+  each one does on sample photos.
+- **Recipes for a Fujifilm X-T30 II**: the same look as a preset, and what to set in the camera's menus.
+- **Export** to TIFF (8 or 16 bits) and JPEG, one by one or in batches, never over an original.
+
+It opens TIFF, JPEG and PNG. Camera RAW files, not yet.
+
+![A Fujifilm recipe: before, after and the camera's menus](docs/img/recipe.jpg)
+
+## Install
+
+You need a Mac with **Apple Silicon** and **macOS 15** or later.
+
+1. Download [**CedarLabs.dmg**](https://github.com/cedarcreeks/CedarLabs/releases/latest/download/CedarLabs.dmg), open it and
+   drag **CedarLabs** onto **Applications**.
+2. The first time, macOS stops it, because it is not registered with Apple. Click **Done** (not *Move to Bin*), open
+   **System Settings → Privacy & Security**, scroll down to *"CedarLabs" was blocked* and click **Open Anyway**.
+3. To scan, install Epson's free driver as well: [how, in CedarScan](https://github.com/cedarcreeks/CedarScan#install).
+   Without a scanner, everything else works.
+
+## How far along it is
+
+A beta by one person. It has been tried with a Perfection V100, 35 mm colour and black-and-white strips and one Mac. Slides
+have only been tried with test images, and other scanners not at all. If something fails,
+[open an issue](https://github.com/cedarcreeks/CedarLabs/issues) with the kind of film and what you saw.
+
+Next: comparable ways to invert a negative, one-click neutral and roll consistency, and dust and scratch repair.
+
+## Build from source
+
+With the Command Line Tools (`xcode-select --install`; no Xcode) and [Rust](https://rustup.rs):
+
+```sh
+git clone https://github.com/cedarcreeks/CedarLabs.git && cd CedarLabs
+bash scripts/instalar_app.sh     # builds it and puts it in Applications
+bash scripts/verificar.sh        # every check
+```
+
+The engine is Rust (`engine/`), the app SwiftUI (`app/`), with a C interface between them:
+[architecture](docs/ARCHITECTURE.md), [C interface](docs/FFI_CONTRACT.md), [performance](docs/PERFORMANCE.md) and
+[what comes from Lightcraft](docs/LIGHTCRAFT.md). Code comments and docs are in Spanish; the codes in them (`DT020`,
+`T055`…) point to a working notebook that is not published.
+
+## Licence
+
+[MIT](LICENSE). The CedarLabs name and symbol are not included, and CedarLabs is not affiliated with Epson, Fujifilm, Kodak,
+Noritsu, Adobe or anyone else it names ([NOTICE](NOTICE.md)). Third-party code and photos: [THIRD_PARTY](THIRD_PARTY.md).
+
+---
+
+## En español
+
+**Un laboratorio de película para el Mac.** Escanea, convierte y revela negativo color, negativo en blanco y negro y
+diapositiva, sin tocar nunca el original. Gratis, de código abierto y en beta. La app está en español.
+
+- **Escanear** con un escáner Epson, con la ventana de [CedarScan](https://github.com/cedarcreeks/CedarScan), directo al carrete.
+- **Organizar** por carretes y fotogramas, con versiones de cada foto y ajustes copiados a todo el carrete.
+- **Convertir** el negativo midiendo la base de la película, por foto o para el carrete entero.
+- **Revelar** con las herramientas de [Lightcraft](https://github.com/storytold/lightcraft); los deslizadores también se mueven
+  con las flechas, para afinar.
+- **Presets**: los 41 de Lightcraft y cinco propios, y abre y guarda los de Lightroom (`.xmp`). En **Presets y recetas…**, en la
+  biblioteca, se ve qué hace cada uno sin abrir ninguna foto.
+- **Recetas para una Fujifilm X-T30 II**, con lo que hay que poner en los menús de la cámara.
+- **Exportar** a TIFF y JPEG, de una en una o por lotes.
+
+Abre TIFF, JPEG y PNG; RAW de cámara, todavía no.
+
+**Instalarla** (Mac con Apple Silicon y macOS 15 o posterior): descarga
+[**CedarLabs.dmg**](https://github.com/cedarcreeks/CedarLabs/releases/latest/download/CedarLabs.dmg), ábrelo y arrastra
+**CedarLabs** a **Aplicaciones**. La primera vez macOS la para, porque no está registrada en Apple: pulsa **OK** (no *Trasladar
+a la Papelera*), abre **Ajustes del Sistema → Privacidad y seguridad**, baja hasta *Se ha bloqueado «CedarLabs»* y pulsa **Abrir
+igualmente**. Para escanear hace falta además el [driver gratuito de Epson](https://github.com/cedarcreeks/CedarScan#instalación).
+
+**Cómo está**: probada con un Perfection V100, tiras de 35 mm en color y en blanco y negro, y un solo Mac. Las diapositivas,
+sólo con imágenes de prueba. Si algo falla, [abre una incidencia](https://github.com/cedarcreeks/CedarLabs/issues).

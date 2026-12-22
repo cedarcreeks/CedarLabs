@@ -1,0 +1,13 @@
+# Copia de `crates/film` de Lightcraft en la rev fijada (8bafed2d), con los cambios de CedarLabs que dice ORIGEN.md. Su
+# Cargo.toml original es `Cargo.toml.original`: aquí, las dependencias del workspace de Lightcraft, resueltas a sus valores.
+[package]
+name = "lightcraft-film"
+version = "0.23.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "LightCraft film-negative conversion: film base, levels in density space, film presets, colour and tone (L1)"
+publish = false
+
+[dependencies]
+# Pure-Rust libm: the conversion's maths gives the same numbers on every target, the browser included.
+libm = "0.2"

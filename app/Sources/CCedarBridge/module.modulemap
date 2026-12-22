@@ -1,0 +1,6 @@
+// La cabecera es la del motor (generada por cbindgen y vigilada por un test): aquí no se copia.
+module CCedarBridge {
+    header "../../../engine/crates/cedar-bridge/include/cedar_bridge.h"
+    link "cedar_bridge"
+    export *
+}

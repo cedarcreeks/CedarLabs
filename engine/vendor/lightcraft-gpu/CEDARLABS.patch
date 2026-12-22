@@ -1,0 +1,219 @@
+diff -ruN a/src/ctx.rs b/src/ctx.rs
+--- a/src/ctx.rs	2026-12-20 22:08:43
++++ b/src/ctx.rs	2026-12-20 22:08:43
+@@ -81,6 +81,7 @@
+             "nrcj_links",
+             "nrcj_dh",
+             "nrcj_dv",
++            "nrcj_dhv",
+             "nrcj_recon",
+         ],
+     },
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-12-20 22:08:43
++++ b/src/lib.rs	2026-12-20 22:08:43
+@@ -51,7 +51,7 @@
+ mod vram;
+ 
+ #[cfg(not(target_arch = "wasm32"))]
+-pub use render::{DisplayFrame, GpuStages, Output};
++pub use render::{DisplayFrame, GpuStages, NOISE_MODELS_COMPUTED, NRCJ_FUSED, Output};
+ /// The wgpu the renderer is built on (the same crate eframe uses: hosts hand over its device).
+ #[cfg(not(target_arch = "wasm32"))]
+ pub use wgpu;
+@@ -653,6 +653,27 @@
+         let _ = (src, info, s, req, stages);
+         Err(Fallback::NotTried)
+     }
++}
++
++/// CedarLabs (T038): compute now, on the calling thread (the CPU only), the whole-frame noise models
++/// ([`lightcraft_pipeline::colour_noise`], [`lightcraft_pipeline::black_noise`]) that [`try_render`] of the same arguments
++/// will need, and keep them in `stages` where that render takes them instead of computing them: the same functions on the
++/// same plan, so the same result. For the first draft of a slider drag, rendered at a size of its own (no cached stages): its
++/// colour noise model costs ~30 ms on the CPU at 2048 px. `false` when they were at hand already (nothing computed).
++#[cfg(not(target_arch = "wasm32"))]
++pub fn prewarm_noise(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, stages: &StageCache) -> bool {
++    // as `run` does: the effective settings, then the render's own
++    let effective = s.effective();
++    let s = &*lightcraft_pipeline::settings_for(&effective, req);
++    let plan = lightcraft_pipeline::plan(src, info, s, req);
++    let ext = stages.extension::<GpuStages>();
++    if ext.has_noise(src, plan.noise_key) {
++        return false;
++    }
++    let colour = lightcraft_pipeline::colour_noise(src, info, &plan);
++    let black = lightcraft_pipeline::black_noise(src, info, &plan);
++    ext.set_prewarmed(src, plan.noise_key, colour, black);
++    true
+ }
+ 
+ /// [`render`] for the window: when the device is the window's ([`adopt_window_device`]) and the
+diff -ruN a/src/render.rs b/src/render.rs
+--- a/src/render.rs	2026-12-20 22:08:43
++++ b/src/render.rs	2026-12-20 22:08:43
+@@ -24,8 +24,29 @@
+     entries: Mutex<Vec<Entry>>,
+     /// The uploaded source (a view renders one photo at several sizes).
+     source: Mutex<Option<(Weak<Rgb32f>, Arc<Buf>)>>,
++    /// CedarLabs (T038): the noise models of a render to come, computed ahead of it by [`crate::prewarm_noise`].
++    prewarmed: Mutex<Option<Prewarmed>>,
+ }
+ 
++/// CedarLabs (T038): the whole-frame noise models ([`lightcraft_pipeline::colour_noise`] and
++/// [`lightcraft_pipeline::black_noise`]) of one source and `Plan::noise_key`, computed ahead of the render that needs them
++/// (the first draft of a slider drag at a size of its own) by the same functions on the same plan: the render takes them
++/// instead of computing them, with the same result.
++struct Prewarmed {
++    src: Weak<Rgb32f>,
++    key: u64,
++    colour: Option<JointNoise>,
++    black: Option<f32>,
++}
++
++/// CedarLabs (T038): the joint colour NR diffusion with the fused `nrcj_dhv` kernel (on) or Lightcraft's two passes
++/// `nrcj_dh` + `nrcj_dv` (off): the same bits; the switch is for its test.
++pub static NRCJ_FUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
++
++/// CedarLabs (T038): how many joint colour NR noise models the renders computed themselves (not taken from
++/// [`crate::prewarm_noise`]): its test reads it.
++pub static NOISE_MODELS_COMPUTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
+ const CAPACITY: usize = 2;
+ 
+ #[derive(Clone)]
+@@ -82,6 +103,32 @@
+         }
+     }
+ 
++    /// CedarLabs (T038): whether the noise models of `src` under `key` are at hand already: computed ahead, or in a cached
++    /// entry.
++    pub(crate) fn has_noise(&self, src: &Arc<Rgb32f>, key: u64) -> bool {
++        let ahead = self.prewarmed.lock().unwrap_or_else(|e| e.into_inner());
++        if ahead.as_ref().is_some_and(|p| p.key == key && std::ptr::eq(p.src.as_ptr(), Arc::as_ptr(src))) {
++            return true;
++        }
++        drop(ahead);
++        self.lock().iter().any(|e| {
++            std::ptr::eq(e.src.as_ptr(), Arc::as_ptr(src))
++                && e.colour_noise.as_ref().is_some_and(|(k, _)| *k == key)
++                && e.black_noise.is_some_and(|(k, _)| k == key)
++        })
++    }
++
++    /// CedarLabs (T038): keep the noise models computed ahead for `src` under `key` (replacing any other).
++    pub(crate) fn set_prewarmed(&self, src: &Arc<Rgb32f>, key: u64, colour: Option<JointNoise>, black: Option<f32>) {
++        *self.prewarmed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Prewarmed { src: Arc::downgrade(src), key, colour, black });
++    }
++
++    /// CedarLabs (T038): the noise models computed ahead for `src` under `key`, if any.
++    fn prewarmed(&self, src: &Arc<Rgb32f>, key: u64) -> Option<(Option<JointNoise>, Option<f32>)> {
++        let g = self.prewarmed.lock().unwrap_or_else(|e| e.into_inner());
++        g.as_ref().filter(|p| p.key == key && std::ptr::eq(p.src.as_ptr(), Arc::as_ptr(src))).map(|p| (p.colour, p.black))
++    }
++
+     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
+         let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+         g.retain(|e| e.src.strong_count() > 0); // entries of a freed source can never hit
+@@ -826,10 +873,28 @@
+     let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == plan.lin_key) {
+         Some((_, b)) => b,
+         None => {
++            // CedarLabs (T038): the models computed ahead for this source and key are the ones these calls would give
++            // (same functions, same plan); the colour one only where the render computes one (joint colour NR on).
++            let ahead = stages.and_then(|st| st.prewarmed(src, plan.noise_key));
+             if colour_noise.is_none() {
+-                colour_noise = lightcraft_pipeline::colour_noise(src, info, &plan).map(|n| (plan.noise_key, n));
++                let wanted = local::joint_colour_nr(s) && local::nrc_params(s, plan.detail_scale).is_some();
++                colour_noise = match ahead.and_then(|(c, _)| c).filter(|_| wanted) {
++                    Some(n) => Some((plan.noise_key, n)),
++                    None => {
++                        let n = lightcraft_pipeline::colour_noise(src, info, &plan);
++                        if n.is_some() {
++                            NOISE_MODELS_COMPUTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                        }
++                        n.map(|n| (plan.noise_key, n))
++                    }
++                };
+             }
+-            let (_, black) = *black_noise.get_or_insert_with(|| (plan.noise_key, lightcraft_pipeline::black_noise(src, info, &plan)));
++            let (_, black) = *black_noise.get_or_insert_with(|| {
++                (plan.noise_key, match ahead {
++                    Some((_, b)) => b,
++                    None => lightcraft_pipeline::black_noise(src, info, &plan),
++                })
++            });
+             Arc::new(linear(&mut cx, &sampled, info, &plan, &mut host, colour_noise.as_ref().map(|c| &c.1), black))
+         }
+     };
+@@ -1526,10 +1591,17 @@
+     for (k, &(delta, rate)) in plan.iter().enumerate() {
+         let dp = [n as u32, w as u32, bh as u32, delta as u32, rate.to_bits()];
+         for _ in 0..2 {
+-            nrcj(cx, "nrcj_dh", n, &dp, &filtered, Some(&links), &scratch);
+-            std::mem::swap(&mut filtered, &mut scratch);
+-            nrcj(cx, "nrcj_dv", n, &dp, &filtered, Some(&links), &scratch);
+-            std::mem::swap(&mut filtered, &mut scratch);
++            // CedarLabs (T038): `nrcj_dhv` is `nrcj_dh` then `nrcj_dv` in one pass, with the same bits (the vertical step
++            // recomputes the horizontal one's result at the three rows it reads); `NRCJ_FUSED` off, the two passes.
++            if NRCJ_FUSED.load(std::sync::atomic::Ordering::Relaxed) {
++                nrcj(cx, "nrcj_dhv", n, &dp, &filtered, Some(&links), &scratch);
++                std::mem::swap(&mut filtered, &mut scratch);
++            } else {
++                nrcj(cx, "nrcj_dh", n, &dp, &filtered, Some(&links), &scratch);
++                std::mem::swap(&mut filtered, &mut scratch);
++                nrcj(cx, "nrcj_dv", n, &dp, &filtered, Some(&links), &scratch);
++                std::mem::swap(&mut filtered, &mut scratch);
++            }
+         }
+         if let Some(&(next, _)) = plan.get(k + 1) {
+             nrcj(cx, "nrcj_paths", n, &[n as u32, w as u32, bh as u32, delta as u32], &paths, None, &scratch);
+diff -ruN a/src/wgsl/nrcj.wgsl b/src/wgsl/nrcj.wgsl
+--- a/src/wgsl/nrcj.wgsl	2026-12-20 22:08:43
++++ b/src/wgsl/nrcj.wgsl	2026-12-20 22:08:43
+@@ -441,6 +441,45 @@
+     dst[2u * i + 1u] = o.y;
+ }
+ 
++// `nrcj_dh` at pixel `i`, the same operations in the same order.
++fn jdh_at(i: u32, w: u32, delta: u32, rate: f32) -> vec2<f32> {
++    let x = i % w;
++    let p = ja2(i);
++    var o = p;
++    if (x >= delta) {
++        o += rate * b[2u * (i - delta)] * (ja2(i - delta) - p);
++    }
++    if (x + delta < w) {
++        o += rate * b[2u * i] * (ja2(i + delta) - p);
++    }
++    return o;
++}
++
++// `nrcj_dh` then `nrcj_dv` in one pass (CedarLabs, T038): the vertical step reads the horizontal one's result at
++// its pixel and at the two rows delta away, recomputed here instead of written and read back.
++@compute @workgroup_size(256)
++fn nrcj_dhv(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
++    let i = lin_index(g, nw);
++    if (i >= pu(0u)) {
++        return;
++    }
++    let w = pu(1u);
++    let h = pu(2u);
++    let delta = pu(3u);
++    let rate = pf(4u);
++    let y = i / w;
++    let p = jdh_at(i, w, delta, rate);
++    var o = p;
++    if (y >= delta) {
++        o += rate * b[2u * (i - delta * w) + 1u] * (jdh_at(i - delta * w, w, delta, rate) - p);
++    }
++    if (y + delta < h) {
++        o += rate * b[2u * i + 1u] * (jdh_at(i + delta * w, w, delta, rate) - p);
++    }
++    dst[2u * i] = o.x;
++    dst[2u * i + 1u] = o.y;
++}
++
+ // One vertical diffusion step (`nrc_joint::v_row`), parameters as `nrcj_dh`.
+ @compute @workgroup_size(256)
+ fn nrcj_dv(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {

@@ -1,0 +1,15 @@
+{
+  "originHash" : "e2086df99cb9029142ebee66060e76ebd64ef8bfcdcbbad9f9fcc99e1fcfdf06",
+  "pins" : [
+    {
+      "identity" : "cedarscan",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/cedarcreeks/CedarScan.git",
+      "state" : {
+        "revision" : "4e32575329aed3640a5979dce3875d454cd1c6c8",
+        "version" : "0.5.1"
+      }
+    }
+  ],
+  "version" : 3
+}

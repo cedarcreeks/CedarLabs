@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="CedarLabs">
+<title>CedarLabs</title>
+<defs>
+  <mask id="s-placa" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+    <rect width="1024" height="1024" fill="#fff"/>
+    <g fill="#000" stroke="#000" stroke-width="36" stroke-linejoin="round"><path d="M183.5 526.2 C232.1 454.2 401.3 405.6 529.1 409.2 C620.9 412.8 691.1 463.2 736.1 504.6 L736.1 549.6 C691.1 589.2 620.9 636 529.1 639.6 C401.3 643.2 232.1 598.2 183.5 526.2 Z"/><path d="M716.3 519 L840.5 416.4 C818.9 477.6 813.5 501 799.1 527.1 C813.5 553.2 818.9 576.6 840.5 637.8 L716.3 537 Z"/><path d="M404.9 425.4 C444.5 389.4 493.1 355.2 559.7 340.8 C566.9 378.6 579.5 405.6 611.9 425.4 Z"/></g>
+  </mask>
+  <mask id="s-pez" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+    <rect width="1024" height="1024" fill="#fff"/>
+    <circle cx="259.1" cy="508.2" r="15" fill="#000"/><path d="M327.5 452.4 C358.1 497.4 358.1 556.8 327.5 601.8" fill="none" stroke="#000" stroke-width="13" stroke-linecap="round"/>
+  </mask>
+</defs>
+<path d="M162 364 L862 364 L942 444 L942 604 L862 684 L162 684 L82 604 L82 444 Z" fill="#92552F" mask="url(#s-placa)"/>
+<g fill="#222222" mask="url(#s-pez)"><path d="M183.5 526.2 C232.1 454.2 401.3 405.6 529.1 409.2 C620.9 412.8 691.1 463.2 736.1 504.6 L736.1 549.6 C691.1 589.2 620.9 636 529.1 639.6 C401.3 643.2 232.1 598.2 183.5 526.2 Z"/><path d="M716.3 519 L840.5 416.4 C818.9 477.6 813.5 501 799.1 527.1 C813.5 553.2 818.9 576.6 840.5 637.8 L716.3 537 Z"/><path d="M404.9 425.4 C444.5 389.4 493.1 355.2 559.7 340.8 C566.9 378.6 579.5 405.6 611.9 425.4 Z"/></g>
+</svg>

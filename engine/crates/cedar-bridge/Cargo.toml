@@ -1,0 +1,20 @@
+[package]
+name = "cedar-bridge"
+version.workspace = true
+edition = "2024"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+cedar-develop = { path = "../cedar-develop" }
+cedar-engine = { path = "../cedar-engine" }
+cedar-library = { path = "../cedar-library" }
+serde = "1.0.230"
+serde_json = "1.0.157"
+
+[dev-dependencies]
+cedar-develop = { path = "../cedar-develop" }
+cbindgen = "0.29.4"
+cedar-engine = { path = "../cedar-engine" }
+serde_json = "1.0.157"

@@ -1,0 +1,33 @@
+# Copia de `crates/gpu` de Lightcraft en la rev fijada (8bafed2d), con los cambios de CedarLabs que dice ORIGEN.md. Su
+# Cargo.toml original es `Cargo.toml.original`: aquí, las dependencias del workspace de Lightcraft, resueltas a sus valores
+# (las suyas, por git en la misma rev; las de fuera, con la versión de su workspace). Sin sus tests ni ejemplos, que necesitan
+# crates de desarrollo de su workspace.
+[package]
+name = "lightcraft-gpu"
+version = "0.23.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "LightCraft GPU develop pipeline: wgpu compute (WGSL) twin of the CPU pipeline, which stays the reference (L3)"
+publish = false
+
+[dependencies]
+lightcraft-geom = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
+lightcraft-color = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
+lightcraft-raster = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
+lightcraft-develop = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
+lightcraft-faces = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
+lightcraft-pipeline = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
+log = "0.4"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "vulkan", "dx12", "wgsl"] }
+pollster = "1"
+bytemuck = { version = "1", features = ["derive"] }
+
+[features]
+default = []
+# Sus funciones opcionales `denoise` y `sam` traen crates que no están en el árbol de CedarLabs, que no las usa: se declaran
+# (su código las nombra) y no se activan.
+denoise = []
+sam = []
+test-support = []

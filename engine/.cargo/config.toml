@@ -1,0 +1,3 @@
+[env]
+# Mismo mínimo que la app (DT014): sin esto, el SQLite incluido se compila para la versión del SDK y el enlazador avisa.
+MACOSX_DEPLOYMENT_TARGET = "15.0"
