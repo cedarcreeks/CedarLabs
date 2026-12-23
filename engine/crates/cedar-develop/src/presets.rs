@@ -352,7 +352,12 @@ pub const GRUPOS_PROPIOS: [(&str, &str); 1] = [("Lab", "Laboratorio")];
 /// «Wes Anderson» (T051, DT078): una curva suave con el negro levantado, luces crema, la saturación subida al final (como en
 /// la copia de *Asteroid City*) y el mezclador ajustado para llevar cada color hacia la paleta publicada de sus películas sin
 /// mover la piel (`datos/wes_2026-12-22/`: `paleta.py`, `ajusta.py`, `juzga.py`). El color de verdad está en sus decorados.
-pub const PROPIOS: [PresetFabrica; 5] = [
+///
+/// «Eggers en color» (T062, DT088): el estilo de sus películas en color (*La bruja*, *El hombre del norte*, *Nosferatu*), de cómo
+/// se rodaron según *American Cinematographer* y The Film Stage: todo apagado menos la llama, aparte el cielo y el follaje, y
+/// las luces con tope. La curva y el tinte frío son gusto; el mezclador, ajustado para cumplir su criterio en una carta
+/// (`datos/eggers_color_2026-12-23/`: `ajusta.py`, `busca.py`, `juzga.py`). La niebla la pone el día.
+pub const PROPIOS: [PresetFabrica; 6] = [
     PresetFabrica {
         id: "cl.noritsu",
         original: "Noritsu",
@@ -387,6 +392,13 @@ pub const PROPIOS: [PresetFabrica; 5] = [
         grupo: "Style",
         nombre: "Wes Anderson",
         ajustes: r#"{"treatment": "color", "curve": {"master": [{"x": 0, "y": 0.08}, {"x": 0.08, "y": 0.125}, {"x": 0.2, "y": 0.238}, {"x": 0.4, "y": 0.455}, {"x": 0.6, "y": 0.66}, {"x": 0.8, "y": 0.85}, {"x": 0.92, "y": 0.945}, {"x": 1, "y": 0.985}]}, "color": {"saturation": 19.0}, "grading": {"highlights": {"hue": 46, "sat": 8}, "midtones": {"hue": 46, "sat": 5}}, "grain": {"amount": 14, "size": 22, "roughness": 45}, "mixer": {"red": {"hue": 5.0, "sat": -8.0, "lum": -4.0}, "orange": {"hue": -9.0, "sat": -23.0, "lum": -4.0}, "yellow": {"hue": -15.0, "sat": 0.0, "lum": -15.0}, "green": {"hue": -24.0, "sat": -43.0, "lum": 11.0}, "aqua": {"hue": 7.0, "sat": 1.0, "lum": 3.0}, "blue": {"hue": -69.0, "sat": -24.0, "lum": 29.0}, "purple": {"hue": 7.0, "sat": -40.0, "lum": 25.0}, "magenta": {"hue": 51.0, "sat": -22.0, "lum": 31.0}}}"#,
+    },
+    PresetFabrica {
+        id: "cl.eggers-color",
+        original: "Eggers colour",
+        grupo: "Style",
+        nombre: "Eggers en color",
+        ajustes: r#"{"treatment": "color", "curve": {"master": [{"x": 0, "y": 0.03}, {"x": 0.08, "y": 0.092}, {"x": 0.2, "y": 0.205}, {"x": 0.4, "y": 0.392}, {"x": 0.6, "y": 0.586}, {"x": 0.8, "y": 0.765}, {"x": 0.92, "y": 0.86}, {"x": 1, "y": 0.915}]}, "color": {"saturation": -16.0, "vibrance": -13.0}, "grading": {"shadows": {"hue": 215, "sat": 6}, "midtones": {"hue": 210, "sat": 3}}, "grain": {"amount": 10, "size": 25, "roughness": 50}, "mixer": {"red": {"hue": 21.0, "sat": 10.0, "lum": 11.0}, "orange": {"hue": 1.0, "sat": 17.0, "lum": -16.0}, "yellow": {"hue": 37.0, "sat": 8.0, "lum": -68.0}, "green": {"hue": -5.0, "sat": -59.0, "lum": -6.0}, "aqua": {"hue": 0.0, "sat": -40.0, "lum": -4.0}, "blue": {"hue": -4.0, "sat": -50.0, "lum": -4.0}, "purple": {"hue": 0.0, "sat": -45.0, "lum": -4.0}, "magenta": {"hue": -7.0, "sat": -40.0, "lum": -4.0}}}"#,
     },
 ];
 

@@ -193,6 +193,7 @@ fn l4_que_presets_nuestros_salen_enteros() {
         ("cl.double-x", vec![]),
         ("cl.eggers", vec![]),
         ("cl.wes-anderson", vec![]),
+        ("cl.eggers-color", vec![]),
         ("cl.noritsu", vec!["Mezclador de canales"]),
     ] {
         let p = presets::preset(id).unwrap();

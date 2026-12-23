@@ -36,6 +36,7 @@ struct CedarLabsApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("Importar…") { m.dialogoImportar() }.keyboardShortcut("o")
                 Button("Escanear…") { m.abrirEscaner() }.keyboardShortcut("o", modifiers: [.command, .shift])
+                if !Modelo.sinCamara { Button("Fotos de la cámara…") { m.abrirCamara() } }
                 Button("Exportar…") { m.abrirHojaExportar() }.keyboardShortcut("e").disabled(!m.hayFoto || m.lote != nil)
                 Divider()
                 Button("Importar presets de Lightroom…") { m.dialogoImportarPresets() }
@@ -49,6 +50,7 @@ struct CedarLabsApp: App {
                 Button("Elegir las del carrete") { m.elegirLasDelCarrete() }.disabled(m.carreteDeLaActiva == nil)
                 Button("Sincronizar ajustes…") { m.pedirSincronizar() }.keyboardShortcut("s", modifiers: [.command, .shift])
                     .disabled(!m.puedeSincronizar)
+                Button(m.tituloCorregirElegidas) { m.corregirElegidasComoLaboratorio() }.disabled(!m.puedeCorregirElegidas)
                 Divider()
                 Button("Guardar los ajustes como receta…") { m.pedirGuardarReceta() }.disabled(!m.puedeGuardarReceta)
                 Menu(m.tituloAplicarReceta) { MenuRecetas(m: m) }
@@ -109,6 +111,10 @@ struct CedarLabsApp: App {
                     m.atajoDelVisor { m.herramientaRecorte.toggle() }
                 }
                 .keyboardShortcut("r", modifiers: []).disabled(m.revelado == nil || m.hojaDelante)
+                Button(m.herramientaRetocar ? "Cerrar la herramienta de retocar" : "Quitar motas y retocar") {
+                    m.atajoDelVisor { m.herramientaRetocar.toggle() }
+                }
+                .keyboardShortcut("q", modifiers: []).disabled(m.revelado == nil || m.hojaDelante)
                 Button("Hecho") { m.atajoDelVisor { m.herramientaRecorte = false } }
                     .keyboardShortcut(.return, modifiers: []).disabled(!m.herramientaRecorte || m.hojaDelante)
                 Button("Cambiar la guía") { m.atajoDelVisor { m.siguienteGuia() } }
@@ -137,7 +143,10 @@ struct CedarLabsApp: App {
         }
         // El escáner (B2, DT063), en su ventana como Epson Scan: la abre `m.abrirEscaner()` (Studio, el menú, el guion).
         Window("Escanear", id: "escaner") { VentanaEscaner(m: m) }
+        // La cámara (T059), en la suya: la abre `m.abrirCamara()`.
+        Window("Fotos de la cámara", id: "camara") { VentanaCamara(m: m).tint(Tema.cedro) }
             .defaultSize(width: 1120, height: 760)
+            .commandsRemoved()  // sin su entrada en «Ventana»: se abre desde «Archivo», y sólo si esta versión la lleva
         // Qué hace cada preset y cada receta, sin abrir una foto (T055): la abre `m.abrirMuestras()`.
         Window("Muestras de presets y recetas", id: "muestras") { VentanaMuestras(m: m).tint(Tema.cedro) }
             .defaultSize(width: 1180, height: 780)
@@ -185,15 +194,31 @@ final class Delegado: NSObject, NSApplicationDelegate {
     /// (Lightcraft #620; I13.6, F4).
     func applicationWillTerminate(_ n: Notification) {
         // La sesión con el escáner, cerrada: si no, el driver la da por ocupada hasta que caduca.
-        MainActor.assumeIsolated { Delegado.modelo?.escaner?.scanner.close() }
+        // Y la cámara se despide: se queda esperando si no se le dice nada.
+        MainActor.assumeIsolated {
+            Delegado.modelo?.escaner?.scanner.close()
+            Delegado.modelo?.camara.ventana?.closeNow()
+        }
         cerrarGPU()
+    }
+}
+
+/// Las otras ventanas, cuando el modelo las pide. Aparte de `Ventana`: con una más, el compilador no podía con su cuerpo.
+private struct AbreVentanas: ViewModifier {
+    @Bindable var m: Modelo
+    @Environment(\.openWindow) private var abrir
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: m.hojaEscaner) { _, v in if v { abrir(id: "escaner"); m.hojaEscaner = false } }
+            .onChange(of: m.hojaCamara) { _, v in if v { abrir(id: "camara"); m.hojaCamara = false } }
+            .onChange(of: m.hojaMuestras) { _, v in if v { abrir(id: "muestras"); m.hojaMuestras = false } }
     }
 }
 
 struct Ventana: View {
     @Bindable var m: Modelo
     @Environment(\.undoManager) private var undo
-    @Environment(\.openWindow) private var abrirVentana
 
     var body: some View {
         NavigationSplitView {
@@ -227,6 +252,7 @@ struct Ventana: View {
                 }
                 if m.mostrarTira && !m.fotos.isEmpty { Divider(); Tira(m: m) }
                 BarraLote(m: m)
+                BarraTecnico(m: m)
             }
             .toolbar {
                 ToolbarItem(placement: .principal) {
@@ -255,12 +281,8 @@ struct Ventana: View {
         .task { await m.cargarPresetsImportados() }
         .onChange(of: undo) { _, u in m.undoManager = u }
         .onChange(of: m.hojaDelante) { _, delante in if !delante { Modelo.ponerMenusAlDia() } }
-        .onChange(of: m.hojaEscaner) { _, v in
-            if v { abrirVentana(id: "escaner"); m.hojaEscaner = false }
-        }
-        .onChange(of: m.hojaMuestras) { _, v in
-            if v { abrirVentana(id: "muestras"); m.hojaMuestras = false }
-        }
+        .onAppear { m.vigilarTeclas() }
+        .modifier(AbreVentanas(m: m))
         .sheet(isPresented: Binding(get: { m.hojaNumero != nil }, set: { if !$0 { m.hojaNumero = nil } })) { HojaNumero(m: m) }
         .sheet(isPresented: Binding(get: { m.hojaVersion != nil }, set: { if !$0 { m.hojaVersion = nil } })) { HojaVersion(m: m) }
         // En la ventana, no en el Darkroom: las versiones se piden también desde Studio, con el inspector oculto (E5).

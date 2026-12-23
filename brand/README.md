@@ -4,7 +4,9 @@ Un trofeo de pesca de pared, reducido a vectores planos (spec §4): un pez de pe
 madera con los extremos biselados. Todo sale de **una sola geometría**, `generar.swift` (DT012):
 
 ```bash
-swift brand/generar.swift brand
+swift brand/generar.swift brand                    # la de CedarLabs
+swift brand/generar.swift brand --cedarscan DIR    # el icono de CedarScan, en DIR
+swift brand/generar.swift brand --fujilink DIR     # el icono de Fujilink, en DIR
 ```
 
 | fichero | qué es (§4.5) |

@@ -20,11 +20,17 @@ slides, without ever touching the original.<br><sub>free and open source · beta
 
 - **Scan** with an Epson scanner, in the window of [CedarScan](https://github.com/cedarcreeks/CedarScan): positive preview,
   frames found for you, 48 bits, straight into the roll.
+- **Copy from a Fujifilm X camera** over the camera's own Wi-Fi, in the window of
+  [Fujilink](https://github.com/cedarcreeks/Fujilink): it only reads from the camera. **Not in the download
+  yet**: it stays switched off until it has been tried with a real camera, not only a simulated one.
 - **Organise** by rolls and frames, with several versions of a photo and settings copied across the roll.
 - **Convert** negatives by measuring the film base, once per frame or shared by the whole roll.
+- **Judge** a colour negative the way a lab technician would: what is off in the light, the colour or the contrast, what is
+  lost on the film itself, and a corrected print beside yours to accept or ignore. One frame or a whole roll.
+- **Remove dust**: click a speck, draw over a scratch, or let it look for them and choose which ones go.
 - **Develop** with the tools of [Lightcraft](https://github.com/storytold/lightcraft) on the GPU: light, curves, colour,
   grading, grain, detail, lens, crop and perspective. Every slider also moves with the arrow keys, for fine work.
-- **Presets**: Lightcraft's 41 and five of our own, and it opens and saves Lightroom presets (`.xmp`). A gallery shows what
+- **Presets**: Lightcraft's 41 and six of our own, and it opens and saves Lightroom presets (`.xmp`). A gallery shows what
   each one does on sample photos.
 - **Recipes for a Fujifilm X-T30 II**: the same look as a preset, and what to set in the camera's menus.
 - **Export** to TIFF (8 or 16 bits) and JPEG, one by one or in batches, never over an original.
@@ -50,7 +56,7 @@ A beta by one person. It has been tried with a Perfection V100, 35 mm colour and
 have only been tried with test images, and other scanners not at all. If something fails,
 [open an issue](https://github.com/cedarcreeks/CedarLabs/issues) with the kind of film and what you saw.
 
-Next: comparable ways to invert a negative, one-click neutral and roll consistency, and dust and scratch repair.
+Next: comparable ways to invert a negative, one-click neutral and roll consistency.
 
 ## Build from source
 
@@ -80,11 +86,16 @@ Noritsu, Adobe or anyone else it names ([NOTICE](NOTICE.md)). Third-party code a
 diapositiva, sin tocar nunca el original. Gratis, de código abierto y en beta. La app está en español.
 
 - **Escanear** con un escáner Epson, con la ventana de [CedarScan](https://github.com/cedarcreeks/CedarScan), directo al carrete.
+- **Copiar de una Fujifilm X** por la wifi de la propia cámara, con la ventana de [Fujilink](https://github.com/cedarcreeks/Fujilink):
+  de la cámara sólo lee. **En la descarga todavía no está**: sigue apagado hasta probarlo con una cámara de verdad.
 - **Organizar** por carretes y fotogramas, con versiones de cada foto y ajustes copiados a todo el carrete.
 - **Convertir** el negativo midiendo la base de la película, por foto o para el carrete entero.
+- **Juzgar** un negativo color como un técnico de laboratorio: qué falla en la luz, el color o el contraste, qué se perdió en la
+  película, y al lado la copia corregida, para aceptarla o no. Una foto o el carrete entero.
+- **Quitar el polvo**: un clic en la mota, un trazo sobre la raya, o que las busque y eliges cuáles se van.
 - **Revelar** con las herramientas de [Lightcraft](https://github.com/storytold/lightcraft); los deslizadores también se mueven
   con las flechas, para afinar.
-- **Presets**: los 41 de Lightcraft y cinco propios, y abre y guarda los de Lightroom (`.xmp`). En **Presets y recetas…**, en la
+- **Presets**: los 41 de Lightcraft y seis propios, y abre y guarda los de Lightroom (`.xmp`). En **Presets y recetas…**, en la
   biblioteca, se ve qué hace cada uno sin abrir ninguna foto.
 - **Recetas para una Fujifilm X-T30 II**, con lo que hay que poner en los menús de la cámara.
 - **Exportar** a TIFF y JPEG, de una en una o por lotes.

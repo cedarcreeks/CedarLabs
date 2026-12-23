@@ -192,12 +192,13 @@ fn d4_la_lista_para_la_app() {
     assert_eq!(grupos[10], serde_json::json!({"id": "Lab", "nombre": "Laboratorio"}));
     assert_eq!(grupos[3], serde_json::json!({"id": "Landscape", "nombre": "Paisaje"}));
     let lista = v["presets"].as_array().unwrap();
-    assert_eq!(lista.len(), 46);
+    assert_eq!(lista.len(), 47);
     assert_eq!(lista[41], serde_json::json!({"id": "cl.noritsu", "nombre": "Noritsu", "grupo": "Lab"}));
     assert_eq!(lista[42], serde_json::json!({"id": "cl.tri-x", "nombre": "Estilo Tri-X", "grupo": "B&W"}));
     assert_eq!(lista[43], serde_json::json!({"id": "cl.double-x", "nombre": "Estilo Double-X", "grupo": "B&W"}));
     assert_eq!(lista[44], serde_json::json!({"id": "cl.eggers", "nombre": "Eggers", "grupo": "B&W"}));
     assert_eq!(lista[45], serde_json::json!({"id": "cl.wes-anderson", "nombre": "Wes Anderson", "grupo": "Style"}));
+    assert_eq!(lista[46], serde_json::json!({"id": "cl.eggers-color", "nombre": "Eggers en color", "grupo": "Style"}));
     assert_eq!(lista[0], serde_json::json!({"id": "lc.warm-glow", "nombre": PRESETS[0].nombre, "grupo": "Color"}));
 }
 
@@ -437,6 +438,56 @@ fn antes_y_despues(id: &str, colores: &[[f64; 3]], cantidad: f64) -> Vec<([f64; 
     let despues = sin_grano(id, &[ancha], cantidad).into_iter().skip(12).step_by(24).map(lch);
     let giro = |a: f64, b: f64| (b - a + 540.0).rem_euclid(360.0) - 180.0;
     colores.iter().map(|&c| lch(c)).zip(despues).map(|(a, d)| (a, d, giro(a[2], d[2]))).collect()
+}
+
+/// «Eggers en color» (T062): lo que su criterio pide a una carta (`docs/PENDIENTES.md`). Todo apagado, el cielo y la hierba más, la
+/// llama con su color, la piel viva pero menos, las luces con tope y un gris apenas frío.
+#[test]
+fn t062_eggers_en_color_cumple_su_criterio_en_la_carta() {
+    let id = "cl.eggers-color";
+    let grises = vec![(0..=100).map(|i| [f64::from(i) / 100.0; 3]).collect::<Vec<_>>()];
+    for cantidad in [100.0, 200.0] {
+        let r: Vec<_> = sin_grano(id, &grises, cantidad).into_iter().map(lch).collect();
+        assert!(r.windows(2).all(|p| p[1][0] >= p[0][0] - 0.01), "al {cantidad} % la escala baja");
+        if cantidad == 100.0 {
+            for p in &r {
+                assert!(p[1] <= 4.0 && (p[1] < 0.5 || (170.0..=280.0).contains(&p[2])), "un gris coge color: {p:.1?}");
+            }
+            assert!(r[30][1] > 0.5, "las sombras, algo frías: {:?}", r[30]);
+            assert!(
+                (2.0..=8.0).contains(&r[0][0]) && (90.0..=96.0).contains(&r[100][0]),
+                "{:.1?} {:.1?}",
+                r[0],
+                r[100]
+            );
+        }
+    }
+    let fila = |hs: &[f64], ss: &[f64], vs: &[f64]| -> Vec<[f64; 3]> {
+        hs.iter().flat_map(|&h| ss.iter().flat_map(move |&s| vs.iter().map(move |&v| hsv(h, s, v)))).collect()
+    };
+    let guarda = |hs: &[f64]| {
+        let v = antes_y_despues(id, &fila(hs, &[0.3, 0.55, 0.8], &[0.35, 0.55, 0.8]), 100.0);
+        v.iter().map(|x| x.1[1]).sum::<f64>() / v.iter().map(|x| x.0[1]).sum::<f64>()
+    };
+    let todos: Vec<f64> = (0..24).map(|i| f64::from(i) * 15.0).collect();
+    let (cielo, hierba, seca, carta) =
+        (guarda(&[195.0, 210.0, 225.0]), guarda(&[90.0, 105.0, 120.0, 135.0]), guarda(&[60.0, 75.0]), guarda(&todos));
+    assert!(
+        cielo <= 0.45 && hierba <= 0.5 && seca <= 0.7 && carta <= 0.75,
+        "{cielo:.2} {hierba:.2} {seca:.2} {carta:.2}"
+    );
+    for (a, d, giro) in antes_y_despues(id, &fila(&[20.0, 28.0, 36.0, 44.0], &[0.8, 1.0], &[0.8, 0.9, 1.0]), 100.0) {
+        assert!(d[1] >= 0.845 * a[1] && giro.abs() <= 8.0, "la llama {a:.1?} → {d:.1?}, giro {giro:.1}");
+    }
+    for (a, d, giro) in antes_y_despues(id, &fila(&[15.0, 30.0], &[0.3, 0.55], &[0.35, 0.55, 0.8]), 100.0) {
+        assert!(
+            (0.65..=0.9).contains(&(d[1] / a[1])) && giro.abs() <= 6.0 && (-8.0..=3.0).contains(&(d[0] - a[0])),
+            "piel {a:.1?} → {d:.1?}, giro {giro:.1}"
+        );
+    }
+    for (a, d, giro) in antes_y_despues(id, &fila(&[0.0, 345.0], &[0.55, 0.8], &[0.35, 0.55, 0.8]), 100.0) {
+        assert!(giro.abs() <= 6.0, "un rojo sigue rojo: {a:.1?} → {d:.1?}, giro {giro:.1}");
+    }
 }
 
 /// «Wes Anderson» con colores claros y vivos (T054): el primero dejaba en crema el amarillo de un coche, con el 18 % de su

@@ -27,7 +27,9 @@ use serde::Serialize;
 use crate::documento::{DEFAULT_BORDER, Develop, Document, Material, SLIDE_MAX_BLACK, SlideMeasure, StandardSpace};
 use crate::metadatos::Metadatos;
 use crate::receta::ExportSettings;
+use crate::retoque::{self, Mota};
 use crate::salida::{ExportOptions, MetadataPolicy, Resize, SharpenFor, output_sharpen_u8, output_sharpen_u16};
+use crate::tecnico::{self, Juicio, Lectura};
 use crate::{encuadre, entrada, geometria, perfiles};
 
 /// El espacio de la vista del proceso 2.
@@ -104,6 +106,26 @@ pub struct Rendered<'a> {
     pub icc: &'a [u8],
 }
 
+/// La vista que se enseña (`Session::render_view`): sus píxeles son también de la sesión mientras su histograma está por
+/// contar (T043). Nadie los escribe.
+pub struct SharedView<'a> {
+    pub buffer: Arc<RenderBuffer>,
+    pub icc: &'a [u8],
+}
+
+impl<'a> From<Rendered<'a>> for SharedView<'a> {
+    fn from(r: Rendered<'a>) -> Self {
+        SharedView { buffer: Arc::new(r.buffer), icc: r.icc }
+    }
+}
+
+/// El histograma de una vista reciente: contado, o los píxeles de los que saldrá si se pide (T043).
+#[derive(Clone)]
+enum HistogramaVista {
+    Contado(Histogram),
+    PorContar(Arc<RenderBuffer>),
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Stats {
     #[serde(flatten)]
@@ -118,6 +140,8 @@ pub struct Stats {
     pub gpu_fallback: Option<String>,
     /// Lo que tardó cada etapa de la última vista del proceso 2 (T036), para saber de dónde sale un paso lento.
     pub last_view_ms: Option<TiemposVista>,
+    /// Vistas recientes cuyo histograma no se ha pedido: la sesión guarda sus píxeles (T043).
+    pub pending_histograms: usize,
 }
 
 /// Las etapas de una vista del proceso 2, en milisegundos (T036).
@@ -143,6 +167,8 @@ pub struct Session {
     working: OnceLock<Arc<Rgb32f>>,
     /// La imagen de trabajo leída con un perfil asignado, para el espacio con que se hizo (I12).
     assigned: Mutex<Option<(StandardSpace, Arc<Rgb32f>)>>,
+    /// La búsqueda de motas del escaneo, para el perfil con que se hizo: mover la sensibilidad no la repite (0.5, DT085).
+    motas: Mutex<Option<(Option<StandardSpace>, Arc<crate::polvo::Busqueda>)>>,
     /// La imagen de trabajo con el velo de la diapositiva restado, para la asignación y la medida con que se hizo.
     slide_source: Mutex<Option<FuenteDiapositiva>>,
     /// Píxeles recortados del original por canal (alto, bajo), para el histograma del proceso 2.
@@ -152,7 +178,7 @@ pub struct Session {
     /// después de cada render, y así no hace falta otro (medido: 45 ms aparte frente a ~2 ms sobre el búfer de la vista).
     /// Varias, no sólo la última: si mientras tanto llegó la vista del paso siguiente, el de la anterior se revelaba otra vez
     /// por la CPU y frenaba a la siguiente por la GPU (I13.6, T036: pasos de 70–80 ms en el guion).
-    last_histogram: Mutex<std::collections::VecDeque<(Develop, Histogram)>>,
+    last_histogram: Mutex<std::collections::VecDeque<(Develop, HistogramaVista)>>,
     working_count: AtomicU64,
     renders: AtomicU64,
     /// Si la vista de 8 bits se pide a la GPU de Lightcraft (I13.6, F2, DT051); apagado por defecto.
@@ -180,6 +206,7 @@ impl Session {
             engine,
             working: OnceLock::new(),
             assigned: Mutex::new(None),
+            motas: Mutex::new(None),
             slide_source: Mutex::new(None),
             source_clip: OnceLock::new(),
             cache: StageCache::default(),
@@ -234,6 +261,10 @@ impl Session {
             gpu_renders: self.gpu_renders.load(Ordering::Relaxed),
             gpu_fallback: self.gpu_fallback.lock().expect("motivo de la GPU").clone(),
             last_view_ms: *self.last_view_ms.lock().expect("etapas de la vista"),
+            pending_histograms: {
+                let recientes = self.last_histogram.lock().expect("histograma");
+                recientes.iter().filter(|(_, h)| matches!(h, HistogramaVista::PorContar(_))).count()
+            },
         }
     }
 
@@ -276,10 +307,75 @@ impl Session {
         w
     }
 
+    fn motas_de(&self, d: &Develop) -> Arc<crate::polvo::Busqueda> {
+        let clave = d.interpretation.assign;
+        let mut guardada = self.motas.lock().expect("búsqueda de motas");
+        if let Some((c, b)) = &*guardada
+            && *c == clave
+        {
+            return b.clone();
+        }
+        let b = Arc::new(crate::polvo::Busqueda::de(&crate::polvo::reducida(&self.working_for(d))));
+        *guardada = Some((clave, b.clone()));
+        b
+    }
+
+    /// Las motas y pelusas que se ven dentro del recorte de `d`, para revisarlas (0.5, DT085): no cambia nada. Sólo en una
+    /// película; en una foto digital, error.
+    pub fn find_dust(&self, d: &Develop, sensibilidad: f64) -> Result<Vec<Mota>> {
+        d.validate()?;
+        // antes de buscar, que cuesta
+        retoque::pelicula(d)?;
+        retoque::buscar(&self.motas_de(d), &self.working_for(d), d, sensibilidad)
+    }
+
+    /// `d` con las motas `motas` quitadas: cada una, un retoque.
+    pub fn remove_dust(&self, d: &Develop, motas: &[Mota]) -> Result<Develop> {
+        d.validate()?;
+        retoque::quitar(&self.working_for(d), d, motas)
+    }
+
+    /// Un clic o un arrastre de la herramienta de retocar en la vista ([`retoque::marcado`]).
+    pub fn retouch(&self, d: &Develop, puntos: &[[f64; 2]], radio: f64) -> Result<Develop> {
+        d.validate()?;
+        let b = (d.interpretation.material != Material::Digital && puntos.len() == 1).then(|| self.motas_de(d));
+        let src = self.working_for(d);
+        let m = retoque::marcado(b.as_deref(), &src, d, puntos, radio)?;
+        retoque::quitar(&src, d, &[m])
+    }
+
+    /// Los retoques de `d` donde se ven, en su orden.
+    pub fn retouches(&self, d: &Develop) -> Result<Vec<Mota>> {
+        d.validate()?;
+        let img = self.engine.image();
+        Ok(retoque::en_vista(img.width as usize, img.height as usize, d))
+    }
+
     /// Render de un documento: la vista y la exportación pasan por aquí.
     pub fn render(&self, doc: &Document, req: RenderRequest, cancel: &AtomicBool) -> Result<Rendered<'_>> {
+        let v = self.render_con(doc, req, cancel, false)?;
+        // con el histograma ya contado, la sesión no se ha quedado los píxeles: no se copian
+        let buffer = Arc::try_unwrap(v.buffer).unwrap_or_else(|b| (*b).clone());
+        Ok(Rendered { buffer, icc: v.icc })
+    }
+
+    /// `render`, para enseñarlo: con la GPU puesta, una vista de 8 bits sin marca se entrega sin contar antes su histograma,
+    /// que se cuenta de esos mismos píxeles cuando se pide (T043). Las demás, como `render`.
+    pub fn render_view(&self, doc: &Document, req: RenderRequest, cancel: &AtomicBool) -> Result<SharedView<'_>> {
+        self.render_con(doc, req, cancel, true)
+    }
+
+    fn render_con(
+        &self,
+        doc: &Document,
+        req: RenderRequest,
+        cancel: &AtomicBool,
+        histograma_despues: bool,
+    ) -> Result<SharedView<'_>> {
         match doc {
-            Document::V1(d) => Ok(Rendered { buffer: self.engine.render(d, req, cancel)?, icc: self.engine.icc() }),
+            Document::V1(d) => {
+                Ok(SharedView { buffer: Arc::new(self.engine.render(d, req, cancel)?), icc: self.engine.icc() })
+            }
             Document::V2(d) => {
                 if req.clip_overlay && req.bits != 8 {
                     return Err(Error::InvalidEdit(
@@ -290,17 +386,15 @@ impl Session {
                 *self.etapas_render.lock().expect("etapas del render") = (0.0, 0.0);
                 let mut buffer = self.render_v2(d, req.max_side, req.bits, VIEW_SPACE, cancel)?;
                 let (render, convert) = *self.etapas_render.lock().expect("etapas del render");
-                // El histograma, de la vista sin marca: la marca pinta encima.
-                let t1 = Instant::now();
-                let h = self.histogram_of(&buffer);
-                let histogram = t1.elapsed().as_secs_f64() * 1e3;
-                {
-                    let mut recientes = self.last_histogram.lock().expect("histograma");
-                    recientes.retain(|(doc, _)| doc != d.as_ref());
-                    if recientes.len() >= HISTOGRAMAS_RECIENTES {
-                        recientes.pop_front();
-                    }
-                    recientes.push_back(((**d).clone(), h));
+                // El histograma, de la vista sin marca: la marca pinta encima. Sin GPU no se deja para después: cada vista
+                // tarda mucho más que su cuenta.
+                let despues =
+                    histograma_despues && !req.clip_overlay && req.bits == 8 && self.gpu.load(Ordering::Relaxed);
+                let (mut histogram, mut contado) = (0.0, None);
+                if !despues {
+                    let t1 = Instant::now();
+                    contado = Some(self.histogram_of(&buffer));
+                    histogram = t1.elapsed().as_secs_f64() * 1e3;
                 }
                 if req.clip_overlay {
                     let codes = self.capture_codes(&buffer, d)?;
@@ -313,7 +407,16 @@ impl Session {
                 let overlay = (total - render - convert - histogram).max(0.0);
                 *self.last_view_ms.lock().expect("etapas de la vista") =
                     Some(TiemposVista { render, convert, histogram, overlay, total });
-                Ok(Rendered { buffer, icc: perfiles::profile(VIEW_SPACE) })
+                let buffer = Arc::new(buffer);
+                let h = contado.map_or_else(|| HistogramaVista::PorContar(buffer.clone()), HistogramaVista::Contado);
+                let mut recientes = self.last_histogram.lock().expect("histograma");
+                recientes.retain(|(doc, _)| doc != d.as_ref());
+                if recientes.len() >= HISTOGRAMAS_RECIENTES {
+                    recientes.pop_front();
+                }
+                recientes.push_back(((**d).clone(), h));
+                drop(recientes);
+                Ok(SharedView { buffer, icc: perfiles::profile(VIEW_SPACE) })
             }
         }
     }
@@ -475,6 +578,64 @@ impl Session {
         }
         out.validate()?;
         Ok(out)
+    }
+
+    /// Lo que se lee en un negativo color: la base de su película y las densidades de la foto (T060). La base es la elegida con
+    /// el cuentagotas o, sin ella, la que se ve en el borde del escaneo entero (el recorte suele dejarlo fuera); la foto que
+    /// se lee es la del recorte.
+    pub fn read_negative(&self, d: &Develop) -> Result<Lectura> {
+        d.validate()?;
+        let n = self.negativo_color(d)?;
+        let src = self.working_for(d);
+        let entero = lightcraft_develop::DevelopSettings { orientation: d.develop.orientation, ..Default::default() };
+        let entero = encuadre::sin_ruido(encuadre::a_medir(&src, &entero, 0.0)?);
+        let recorte = encuadre::sin_ruido(encuadre::a_medir(&src, &d.develop, 0.0)?);
+        tecnico::lee_escaneo(&entero, &recorte, if n.advanced { n.base } else { None })
+    }
+
+    fn negativo_color<'a>(&self, d: &'a Develop) -> Result<&'a lightcraft_develop::Negative> {
+        match (&d.interpretation.negative, d.interpretation.material) {
+            (Some(n), Material::NegativeColour) => Ok(n),
+            _ => Err(Error::InvalidEdit("la copia de laboratorio es de un negativo color".into())),
+        }
+    }
+
+    /// Juzga un negativo color como lo haría un técnico de laboratorio (T060): qué le pasa a la película, qué le pasa a la
+    /// conversión de ahora y si se propone la copia de [`Self::with_lab_print`]. No cambia nada.
+    pub fn judge_negative(&self, d: &Develop) -> Result<Juicio> {
+        let lectura = self.read_negative(d)?;
+        let ahora = self.negativo_color(d)?;
+        let copia = self.lab_print_of(d, &lectura)?;
+        let mut hallazgos = tecnico::hallazgos(&lectura, ahora, self.negativo_color(&copia)?);
+        // Dos vistas pequeñas por la CPU, aparte de la que se mira: ni gastan su caché ni cuentan como suyas.
+        let (src, cache) = (self.source_for(d), StageCache::default());
+        let tapado = |d: &Develop| -> Result<[f64; 2]> {
+            let req = peticion(&src, d, Caja::Lado(480), VIEW_SPACE, OutputDepth::U16, true);
+            match render_cached(&src, &SourceInfo::default(), &d.effective(), &req, &cache).deep {
+                Some(b) => match b.samples {
+                    DeepSamples::U16(v) => Ok(tecnico::tapado(&v, b.width, lectura.foto)),
+                    _ => Err(Error::Internal("Lightcraft devolvió otro tipo de muestras".into())),
+                },
+                None => Err(Error::Internal("Lightcraft no devolvió el render de 16 bits".into())),
+            }
+        };
+        hallazgos.extend(tecnico::tapados(&lectura, tapado(d)?, tapado(&copia)?));
+        let propone = hallazgos.iter().any(|h| h.arregla);
+        Ok(Juicio { lectura, hallazgos, propone, preset: propone && d.sin_aspecto() })
+    }
+
+    /// `d` con la copia que haría un laboratorio (T060): su medida en lugar de la que haya, los controles del negativo a cero
+    /// y, si la foto aún no tiene un aspecto, el preset «Noritsu», con el que se sacó la regla. El tipo de película, el tono y
+    /// el aspecto elegidos, y todo lo demás, se quedan.
+    pub fn with_lab_print(&self, d: &Develop) -> Result<Develop> {
+        self.lab_print_of(d, &self.read_negative(d)?)
+    }
+
+    fn lab_print_of(&self, d: &Develop, lectura: &Lectura) -> Result<Develop> {
+        let mut i = d.interpretation.clone();
+        i.negative = Some(tecnico::negativo(self.negativo_color(d)?, lectura));
+        let out = d.with_interpretation(i)?;
+        if d.sin_aspecto() { out.with_preset(tecnico::PRESET, 100.0) } else { Ok(out) }
     }
 
     /// El cuentagotas de la base (I13.2, D7; `develop.negativePick` de Lightcraft con `target: base`): el color del
@@ -829,10 +990,22 @@ impl Session {
             Document::V1(d) => return self.engine.histogram(d),
             Document::V2(d) => d,
         };
-        if let Some((_, h)) =
-            self.last_histogram.lock().expect("histograma").iter().rev().find(|(v, _)| v == d.as_ref())
-        {
-            return Ok(h.clone());
+        let reciente =
+            self.last_histogram.lock().expect("histograma").iter().rev().find(|(v, _)| v == d.as_ref()).cloned();
+        match reciente {
+            Some((_, HistogramaVista::Contado(h))) => return Ok(h),
+            Some((_, HistogramaVista::PorContar(vista))) => {
+                // Sin el cerrojo: la vista siguiente no espera a esta cuenta.
+                let h = self.histogram_of(&vista);
+                let mut recientes = self.last_histogram.lock().expect("histograma");
+                // Sólo si sigue siendo esa vista: otra del mismo documento puede haber ocupado su sitio.
+                let suya = |g: &HistogramaVista| matches!(g, HistogramaVista::PorContar(b) if Arc::ptr_eq(b, &vista));
+                if let Some((_, g)) = recientes.iter_mut().find(|(_, g)| suya(g)) {
+                    *g = HistogramaVista::Contado(h.clone());
+                }
+                return Ok(h);
+            }
+            None => {}
         }
         let buf = self.render_v2(d, HISTOGRAM_SIDE, 16, VIEW_SPACE, &AtomicBool::new(false))?;
         Ok(self.histogram_of(&buf))

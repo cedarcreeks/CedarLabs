@@ -1,6 +1,7 @@
 // La marca de CedarLabs desde una sola geometría (DT012, spec §4): SVG, PDF, PNG e .icns.
 // Uso: swift brand/generar.swift brand   (escribe en brand/svg, brand/pdf, brand/png y brand/CedarLabs.icns)
 //      swift brand/generar.swift brand --cedarscan DIR   (sólo la marca de CedarScan, el escáner del V100, en DIR)
+//      swift brand/generar.swift brand --fujilink DIR    (el icono de Fujilink, en DIR)
 import CoreGraphics
 import CoreText
 import Foundation
@@ -166,6 +167,17 @@ func dibujarSimboloEscaneo(_ ctx: CGContext, pez cp: Color, placa cpl: Color, lu
     ctx.fill(CGRect(x: hazX - (rayas ? 5 : 11), y: arriba, width: rayas ? 10 : 22, height: abajo - arriba))
 }
 
+/// El símbolo de Fujilink (las fotos de la cámara al Mac, por wifi): el pez y su placa, más abajo, y tres arcos de señal
+/// que salen de la aleta. Con `v` reducida (64 px o menos), dos arcos más gruesos.
+func dibujarSimboloSenal(_ ctx: CGContext, pez cp: Color, placa cpl: Color, _ v: Variante) {
+    let baja = 96.0, foco = CGPoint(x: 556, y: 330 + baja)
+    ctx.saveGState(); ctx.translateBy(x: 0, y: baja); dibujarSimbolo(ctx, pez: cp, placa: cpl, v); ctx.restoreGState()
+    ctx.setStrokeColor(cp.cg); ctx.setLineCap(.round); ctx.setLineWidth(v.agalla ? 26 : 44)
+    for r in v.agalla ? [130.0, 192, 254] : [150.0, 250] {
+        ctx.addArc(center: foco, radius: r, startAngle: -.pi * 0.72, endAngle: -.pi * 0.28, clockwise: false); ctx.strokePath()
+    }
+}
+
 /// Contexto de mapa de bits sRGB con y hacia abajo y la escala del lienzo de 1024 al tamaño pedido.
 func bitmap(_ ancho: Int, _ alto: Int, lienzo: Double = 1024) -> CGContext {
     let ctx = CGContext(data: nil, width: ancho, height: alto, bitsPerComponent: 8, bytesPerRow: 0,
@@ -184,25 +196,26 @@ func guardarPNG(_ ctx: CGContext, _ url: URL) {
 }
 
 /// El icono de macOS: cuadrado redondeado de 824 en un lienzo de 1024 (la rejilla de iconos de macOS), fondo marfil
-/// plano y el símbolo dentro. Por debajo de 64 px, la variante reducida. `invertido`: fondo carbón y pez marfil (§4.5,
-/// la variante invertida) con el símbolo de CedarScan: el pez a medio escanear (21-dic: un icono
-/// propio para cada programa, no el mismo).
-func dibujarIcono(_ ctx: CGContext, _ v: Variante, escala: CGFloat, invertido: Bool = false) {
+/// plano y el símbolo dentro. Por debajo de 64 px, la variante reducida. Cada programa, su fondo y su símbolo (21-dic: un
+/// icono propio para cada uno, no el mismo): CedarScan, carbón y el pez a medio escanear; Fujilink, cedro y la señal.
+func dibujarIcono(_ ctx: CGContext, _ v: Variante, escala: CGFloat, _ marca: Marca) {
     let caja = CGRect(x: 100, y: 100, width: 824, height: 824)
     ctx.addPath(CGPath(roundedRect: caja, cornerWidth: 185, cornerHeight: 185, transform: nil))
-    ctx.setFillColor((invertido ? charcoal : ivory).cg); ctx.fillPath()
+    ctx.setFillColor((marca == .cedarscan ? charcoal : marca == .fujilink ? cedar : ivory).cg); ctx.fillPath()
     ctx.saveGState()
     ctx.translateBy(x: 512, y: 512); ctx.scaleBy(x: escala, y: escala); ctx.translateBy(x: -512, y: -512)
-    if invertido {
-        dibujarSimboloEscaneo(ctx, pez: ivory, placa: cedar, luz: ivory, v, rayas: v.agalla)
-    } else {
-        dibujarSimbolo(ctx, pez: charcoal, placa: cedar, v)
+    switch marca {
+    case .cedarlabs: dibujarSimbolo(ctx, pez: charcoal, placa: cedar, v)
+    case .cedarscan: dibujarSimboloEscaneo(ctx, pez: ivory, placa: cedar, luz: ivory, v, rayas: v.agalla)
+    case .fujilink: dibujarSimboloSenal(ctx, pez: ivory, placa: charcoal, v)
     }
     ctx.restoreGState()
 }
 
+enum Marca { case cedarlabs, cedarscan, fujilink }
+
 /// El iconset de macOS en `destino` (.icns, con iconutil), y los PNG de 1024 y 64 si se pide `pngs`.
-func icono(_ destino: URL, invertido: Bool, pngs: URL? = nil) {
+func icono(_ destino: URL, _ marca: Marca, pngs: URL? = nil) {
     let iconset = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("icono-\(getpid()).iconset")
     try? FileManager.default.removeItem(at: iconset)
     try! FileManager.default.createDirectory(at: iconset, withIntermediateDirectories: true)
@@ -211,7 +224,7 @@ func icono(_ destino: URL, invertido: Bool, pngs: URL? = nil) {
             let px = base * escala
             let ctx = bitmap(px, px)
             // Hasta 64 px, la variante reducida y casi a todo el ancho de la caja: a 16 px cada píxel cuenta.
-            dibujarIcono(ctx, px <= 64 ? reducida : normal, escala: px <= 64 ? 0.95 : 0.9, invertido: invertido)
+            dibujarIcono(ctx, px <= 64 ? reducida : normal, escala: px <= 64 ? 0.95 : 0.9, marca)
             let nombre = escala == 1 ? "icon_\(base)x\(base).png" : "icon_\(base)x\(base)@2x.png"
             guardarPNG(ctx, iconset.appendingPathComponent(nombre))
             if let pngs, [16, 32, 64, 1024].contains(px) && (escala == 1 || px == 1024 || px == 64) {
@@ -252,12 +265,19 @@ let fm = FileManager.default
 if let i = CommandLine.arguments.firstIndex(of: "--cedarscan"), i + 1 < CommandLine.arguments.count {
     let dir = URL(fileURLWithPath: CommandLine.arguments[i + 1])
     try! fm.createDirectory(at: dir, withIntermediateDirectories: true)
-    icono(dir.appendingPathComponent("CedarScan.icns"), invertido: true, pngs: dir)
+    icono(dir.appendingPathComponent("CedarScan.icns"), .cedarscan, pngs: dir)
     for (nombre, cp) in [("symbol_light", charcoal), ("symbol_dark", ivory)] {
         let ctx = bitmap(512, 512)
         dibujarSimboloEscaneo(ctx, pez: cp, placa: cedar, luz: cp, normal, rayas: true)
         guardarPNG(ctx, dir.appendingPathComponent("\(nombre).png")); print("escrito \(nombre).png")
     }
+    exit(0)
+}
+// Fujilink, la app aparte que trae las fotos de la cámara.
+if let i = CommandLine.arguments.firstIndex(of: "--fujilink"), i + 1 < CommandLine.arguments.count {
+    let dir = URL(fileURLWithPath: CommandLine.arguments[i + 1])
+    try! fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    icono(dir.appendingPathComponent("Fujilink.icns"), .fujilink, pngs: dir)
     exit(0)
 }
 for sub in ["svg", "pdf", "png"] { try! fm.createDirectory(at: raiz.appendingPathComponent(sub), withIntermediateDirectories: true) }
@@ -315,7 +335,7 @@ do {
 }
 
 // Icono de macOS: iconset y .icns con iconutil.
-icono(raiz.appendingPathComponent("CedarLabs.icns"), invertido: false, pngs: raiz.appendingPathComponent("png"))
+icono(raiz.appendingPathComponent("CedarLabs.icns"), .cedarlabs, pngs: raiz.appendingPathComponent("png"))
 
 print(String(format: "contraste: carbón/marfil %.2f · cedro/marfil %.2f · carbón/cedro %.2f · marfil/cedro %.2f",
              contraste(charcoal, ivory), contraste(cedar, ivory), contraste(charcoal, cedar), contraste(ivory, cedar)))

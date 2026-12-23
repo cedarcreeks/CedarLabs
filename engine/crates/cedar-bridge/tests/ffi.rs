@@ -850,7 +850,7 @@ fn recetas_de_camara_por_la_frontera() {
     assert_eq!(unsafe { cedar_develop_camera_recipes_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
     let l: serde_json::Value = serde_json::from_str(&take(j)).unwrap();
     let nombres: Vec<_> = l.as_array().unwrap().iter().map(|r| r["nombre"].as_str().unwrap().to_string()).collect();
-    assert_eq!(nombres, ["Eggers", "Wes Anderson", "Estilo Tri-X", "Estilo Double-X"]);
+    assert_eq!(nombres, ["Eggers", "Eggers en color", "Wes Anderson", "Estilo Tri-X", "Estilo Double-X"]);
     // el preset que señala lo acepta la función que lo aplica
     let mut d = ptr::null_mut();
     assert_eq!(unsafe { cedar_develop_default_json(&mut d, ptr::null_mut()) }, CEDAR_OK);
@@ -926,7 +926,7 @@ fn presets_de_fabrica_por_la_frontera() {
     let (mut j, mut e) = (ptr::null_mut(), ptr::null_mut());
     assert_eq!(unsafe { cedar_develop_presets_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
     let l: serde_json::Value = serde_json::from_str(&take(j)).unwrap();
-    assert_eq!((l["grupos"].as_array().unwrap().len(), l["presets"].as_array().unwrap().len()), (11, 46));
+    assert_eq!((l["grupos"].as_array().unwrap().len(), l["presets"].as_array().unwrap().len()), (11, 47));
     let vivo = l["presets"].as_array().unwrap().iter().find(|p| p["id"] == "lc.vivid-pop").unwrap();
     assert_eq!(vivo["nombre"], "Color vivo");
     let mut d = ptr::null_mut();
@@ -1129,6 +1129,132 @@ fn el_negativo_color_por_la_frontera() {
     assert_eq!(v["interpretation"]["negative"]["measured"]["balance"], serde_json::json!([1.0, 1.0, 1.0]));
     let (code, _) = error_de(unsafe { cedar_session_negative_balance(s, neutro.as_ptr(), 1, &mut j, &mut e) }, e);
     assert_eq!(code, CEDAR_ERR_INVALID_EDIT);
+    unsafe { cedar_session_free(s) };
+}
+
+/// 0.5, DT085: buscar motas, quitarlas, un clic, dónde están los retoques y quitarlos; y los errores de cada una.
+#[test]
+fn las_motas_por_la_frontera() {
+    let ruta = dir().join("motas.tif");
+    let (w, h) = (400u32, 300u32);
+    // un negativo color liso, con su grano (dos niveles alternos) y dos motas de radio 3
+    let data: Vec<u16> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (f64::from(i % w), f64::from(i / w));
+            let mota = [(120.0, 100.0), (280.0, 200.0)].iter().any(|m: &(f64, f64)| (x - m.0).hypot(y - m.1) <= 3.0);
+            let t = 0.4 + 0.4 * x / f64::from(w) + 0.01 * f64::from((i * 7 % 5) as u8) + if mota { 0.4 } else { 0.0 };
+            let v = |base: f64| (base * 10f64.powf(-t) * 65535.0) as u16;
+            [v(0.60), v(0.23), v(0.11), 65_535]
+        })
+        .collect();
+    let buf = RenderBuffer { width: w, height: h, channels: 4, data: RenderData::U16(data) };
+    std::fs::write(&ruta, encode(&buf, &cedar_engine::icc::srgb_linear_profile(), ExportFormat::Tiff16).unwrap())
+        .unwrap();
+    let s = open(&ruta);
+    let (mut j, mut e) = (ptr::null_mut(), ptr::null_mut());
+    assert_eq!(unsafe { cedar_develop_default_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
+    let neutro = c(&take(j));
+    let material = c("negative_colour");
+    assert_eq!(unsafe { cedar_develop_with_material(neutro.as_ptr(), material.as_ptr(), &mut j, &mut e) }, CEDAR_OK);
+    let doc = c(&take(j));
+    let lista = |j: *mut c_char| -> Vec<serde_json::Value> { serde_json::from_str(&take(j)).unwrap() };
+    let retoques = |d: &CString| -> Vec<serde_json::Value> {
+        let (mut j, mut e) = (ptr::null_mut(), ptr::null_mut());
+        assert_eq!(unsafe { cedar_session_retouches_json(s, d.as_ptr(), &mut j, &mut e) }, CEDAR_OK);
+        serde_json::from_str(&take(j)).unwrap()
+    };
+    assert_eq!(unsafe { cedar_session_find_dust(s, doc.as_ptr(), 50.0, &mut j, &mut e) }, CEDAR_OK);
+    let motas = lista(j);
+    assert_eq!(motas.len(), 2, "{motas:?}");
+    for m in &motas {
+        let x = m["vista"][0][0].as_f64().unwrap() * f64::from(w);
+        assert!((x - 120.5).abs() < 1.5 || (x - 280.5).abs() < 1.5, "{m}");
+        assert!(m["radio_vista"].as_f64().unwrap() * f64::from(w) > 3.0, "{m}");
+    }
+    // quitar sólo una: un retoque, donde estaba
+    let una = c(&serde_json::to_string(&motas[..1]).unwrap());
+    assert_eq!(unsafe { cedar_session_remove_dust(s, doc.as_ptr(), una.as_ptr(), &mut j, &mut e) }, CEDAR_OK);
+    let sin_una = c(&take(j));
+    assert_eq!(retoques(&sin_una).len(), 1);
+    assert_eq!(retoques(&sin_una)[0]["vista"], motas[0]["vista"]);
+    // la otra, con un clic; ya no queda ninguna
+    let p = c(&serde_json::json!([motas[1]["vista"][0]]).to_string());
+    assert_eq!(unsafe { cedar_session_retouch(s, sin_una.as_ptr(), p.as_ptr(), 0.01, &mut j, &mut e) }, CEDAR_OK);
+    let limpia = c(&take(j));
+    assert_eq!(retoques(&limpia).len(), 2);
+    assert_eq!(unsafe { cedar_session_find_dust(s, limpia.as_ptr(), 50.0, &mut j, &mut e) }, CEDAR_OK);
+    assert!(lista(j).is_empty());
+    // borrar el primero deja el segundo; borrarlos todos, el documento de partida
+    assert_eq!(unsafe { cedar_develop_without_retouch(limpia.as_ptr(), 0, &mut j, &mut e) }, CEDAR_OK);
+    assert_eq!(retoques(&c(&take(j)))[0], retoques(&limpia)[1]);
+    assert_eq!(unsafe { cedar_develop_without_retouch(limpia.as_ptr(), -1, &mut j, &mut e) }, CEDAR_OK);
+    assert_eq!(take(j).as_str(), doc.to_str().unwrap());
+    // los errores: un índice que no hay, un material digital, y un JSON que no lo es
+    let (code, _) = error_de(unsafe { cedar_develop_without_retouch(limpia.as_ptr(), 2, &mut j, &mut e) }, e);
+    assert_eq!(code, CEDAR_ERR_INVALID_EDIT);
+    let (code, msg) = error_de(unsafe { cedar_session_find_dust(s, neutro.as_ptr(), 50.0, &mut j, &mut e) }, e);
+    assert!(code == CEDAR_ERR_INVALID_EDIT && msg.contains("película"), "{code} {msg}");
+    let malo = c("[[0.5");
+    let (code, _) = error_de(unsafe { cedar_session_retouch(s, doc.as_ptr(), malo.as_ptr(), 0.01, &mut j, &mut e) }, e);
+    assert_eq!(code, CEDAR_ERR_INVALID_EDIT);
+    let (code, _) = error_de(unsafe { cedar_session_remove_dust(s, doc.as_ptr(), malo.as_ptr(), &mut j, &mut e) }, e);
+    assert_eq!(code, CEDAR_ERR_INVALID_EDIT);
+    unsafe { cedar_session_free(s) };
+}
+
+/// 0.6, DT086: el juicio de un negativo y su copia de laboratorio; y los errores de los dos.
+#[test]
+fn el_tecnico_por_la_frontera() {
+    let ruta = dir().join("tecnico.tif");
+    let (w, h) = (360u32, 300u32);
+    // un borde sin exponer y, dentro, una rampa de densidad
+    let data: Vec<u16> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            let borde = x < 25 || y < 25 || x >= w - 25 || y >= h - 25;
+            let t = if borde { 0.0 } else { 0.25 + 1.3 * f64::from(x - 25) / 310.0 + 0.2 * f64::from(y % 7) / 7.0 };
+            let v = |base: f64, d: f64| (base * 10f64.powf(-d) * 65535.0) as u16;
+            [v(0.40, 0.82 * t), v(0.147, t), v(0.062, 1.15 * t), 65_535]
+        })
+        .collect();
+    let buf = RenderBuffer { width: w, height: h, channels: 4, data: RenderData::U16(data) };
+    std::fs::write(&ruta, encode(&buf, &cedar_engine::icc::srgb_linear_profile(), ExportFormat::Tiff16).unwrap())
+        .unwrap();
+    let s = open(&ruta);
+    let (mut j, mut e) = (ptr::null_mut(), ptr::null_mut());
+    assert_eq!(unsafe { cedar_develop_default_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
+    let neutro = c(&take(j));
+    let material = c("negative_colour");
+    assert_eq!(unsafe { cedar_develop_with_material(neutro.as_ptr(), material.as_ptr(), &mut j, &mut e) }, CEDAR_OK);
+    let doc = c(&take(j));
+    assert_eq!(unsafe { cedar_session_measure_negative(s, doc.as_ptr(), 0.08, &mut j, &mut e) }, CEDAR_OK);
+    let doc = c(&take(j));
+    let juicio = |d: &CString| -> serde_json::Value {
+        let (mut j, mut e) = (ptr::null_mut(), ptr::null_mut());
+        assert_eq!(unsafe { cedar_session_judge_negative(s, d.as_ptr(), &mut j, &mut e) }, CEDAR_OK);
+        serde_json::from_str(&take(j)).unwrap()
+    };
+    let antes = juicio(&doc);
+    assert!(antes["propone"] == true && antes["preset"] == true, "{antes}");
+    // la media de esta rampa no es un gris medio, y la medida de siempre la pone ahí
+    let luz = antes["hallazgos"].as_array().unwrap().iter().find(|h| h["id"] == "luz").expect("la luz");
+    assert!(luz["arregla"] == true && luz["titulo"] == "Sale clara", "{luz}");
+    assert!((antes["lectura"]["base"][1].as_f64().unwrap() - 0.147).abs() < 0.003, "{antes}");
+    assert_eq!(unsafe { cedar_session_lab_print(s, doc.as_ptr(), &mut j, &mut e) }, CEDAR_OK);
+    let copia = c(&take(j));
+    let despues = juicio(&copia);
+    assert!(despues["propone"] == false && despues["preset"] == false, "{despues}");
+    // sólo se toca la conversión y el aspecto: el resto del documento, igual
+    let partes = |d: &CString| -> serde_json::Value { serde_json::from_str(d.to_str().unwrap()).unwrap() };
+    assert_eq!(partes(&copia)["develop"]["crop"], partes(&doc)["develop"]["crop"]);
+    assert_ne!(copia, doc);
+    // los errores: un material digital, un JSON que no lo es
+    let malo = c("{");
+    for f in [cedar_session_judge_negative, cedar_session_lab_print] {
+        let (code, msg) = error_de(unsafe { f(s, neutro.as_ptr(), &mut j, &mut e) }, e);
+        assert!(code == CEDAR_ERR_INVALID_EDIT && msg.contains("negativo color"), "{code} {msg}");
+        assert_ne!(unsafe { f(s, malo.as_ptr(), &mut j, ptr::null_mut()) }, CEDAR_OK);
+    }
     unsafe { cedar_session_free(s) };
 }
 

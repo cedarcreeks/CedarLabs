@@ -171,6 +171,15 @@ Con eso quedaba un parón cada ~20 s, en el paso que tocara: 1 de 120 fuera en u
 espera en 15,9 y 16,4 ms). Con las dos cosas arregladas, tres corridas enteras seguidas del guion: **0 fuera en las tres**, peor p95
 29,2, 26,9 y 30,2 ms, mediana 14,2–14,3 ms. Durante los 1.200 borradores hay 10–12 superficies vivas (24–35 MB), sin crecer.
 
+**La vista no espera a su histograma (23-dic, T043, DT084).** A8 sola, la app de antes (`3673fb3`) y la nueva por turnos, el Mac quieto:
+
+| | pasadas | con algún deslizador fuera de A8 | peor p95 de cada pasada | cuenta más larga dentro de la vista | motor p50 |
+|---|---|---|---|---|---|
+| el histograma, dentro de la vista | 4 | 1 (3 de 120) | 39,1 · 28,0 · 32,4 · 27,9 ms | 31,5 ms | 9,4–9,8 ms |
+| después, cuando se pide | 5 | 0 | 27,7 · 26,7 · 31,2 · 27,3 · 27,8 ms | — | 8,3–8,4 ms |
+
+La mediana de la latencia baja de 13,8–13,9 a 13,6–13,7 ms.
+
 Lo que se aprendió por el camino, cada cosa medida:
 
 - **El histograma pedido a la vez que la vista la frenaba**: llegaba antes, revelaba el suyo por la CPU y competía por los
@@ -205,6 +214,11 @@ de ruido tras la primera vista, como la app.
 
 El precalentado tarda 29–33 ms en el pool de fondo. Cada cambio ataca lo suyo: el modelo, el primer paso (−32 ms); la
 fusión, todos (−5,5 ms de p50 a 2048, −11 a 2560). Contado a Lightcraft en storytold/lightcraft#6366 (DT057).
+
+## Quitar el polvo (DT085, 23-dic-2026)
+
+Fotograma de C-41 a 3200 ppi, release, en el M5: buscar, 0,44–0,46 s la primera vez (mover la sensibilidad no la repite); quitar entre 34 y 51 motas, 0,15–0,18 s;
+revelar a tamaño completo con ellas, 1,7 s, frente a 1,1 s si las fuentes las elige Lightcraft. Sin retoques, el revelado es el de antes.
 
 ## Pendiente de medir
 

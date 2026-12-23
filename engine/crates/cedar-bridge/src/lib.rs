@@ -16,6 +16,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cedar_develop::lote::{Batch, BatchExtras, BatchItem, Conflict, Film, export_batch_with};
@@ -28,7 +29,7 @@ use cedar_develop::{
 use cedar_engine::codec::ExportFormat;
 use cedar_engine::edit::EditDocument;
 use cedar_engine::pipeline::RenderRequest;
-use cedar_engine::tone::RenderData;
+use cedar_engine::tone::{RenderBuffer, RenderData};
 use cedar_library::Library;
 
 /// Éxito.
@@ -224,8 +225,8 @@ pub unsafe extern "C" fn cedar_string_free(s: *mut c_char) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cedar_buffer_free(owner: *mut std::ffi::c_void) {
     if !owner.is_null() {
-        // SAFETY: `owner` es el `Box<RenderData>` que entregó `cedar_session_render`.
-        drop(unsafe { Box::from_raw(owner as *mut RenderData) });
+        // SAFETY: `owner` es el `Box<Arc<RenderBuffer>>` que entregó `cedar_session_render`.
+        drop(unsafe { Box::from_raw(owner as *mut Arc<RenderBuffer>) });
     }
 }
 
@@ -995,6 +996,141 @@ pub unsafe extern "C" fn cedar_session_pick_negative_gray(
     })
 }
 
+/// El juicio de un técnico de laboratorio sobre un negativo color (0.6, DT086): `{"lectura", "hallazgos": [{"id", "titulo",
+/// "detalle", "arregla"}], "propone", "preset"}`. `propone`, si `cedar_session_lab_print` la mejora; `preset`, si además
+/// pondría el preset «Noritsu». No cambia nada. En otro material, o si no se ve la base de la película,
+/// `CEDAR_ERR_INVALID_EDIT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_judge_negative(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let j = s.0.judge_negative(&develop_doc(edit_json)?)?;
+        put_string(unsafe { out(out_json, "out_json") }?, serde_json::to_string(&j).expect("el juicio se serializa"));
+        Ok(())
+    })
+}
+
+/// `edit_json` con la copia que haría un laboratorio (0.6, DT086): la conversión con su medida y los controles del negativo a
+/// cero y, si la foto no tenía un aspecto, el preset «Noritsu». Lo demás se queda. Los errores, los de
+/// `cedar_session_judge_negative`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_lab_print(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let d = s.0.with_lab_print(&develop_doc(edit_json)?)?;
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(d).to_json());
+        Ok(())
+    })
+}
+
+/// Las motas y pelusas que se ven dentro del recorte de `edit_json` (0.5, DT085), de la que más lo parece a la que menos:
+/// `[{"puntos", "radio", "vista", "radio_vista", "pico", "nota"}]`. `vista` son los puntos del trazo de 0 a 1 desde arriba a
+/// la izquierda de la vista, y `radio_vista` va en anchos de la vista; `puntos` y `radio` son los que recibe
+/// `cedar_session_remove_dust`. `sensitivity`, de 0 a 100. No cambia nada. En una foto digital, `CEDAR_ERR_INVALID_EDIT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_find_dust(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    sensitivity: f64,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let m = s.0.find_dust(&develop_doc(edit_json)?, sensitivity)?;
+        put_string(unsafe { out(out_json, "out_json") }?, serde_json::to_string(&m).expect("las motas se serializan"));
+        Ok(())
+    })
+}
+
+/// `edit_json` con las motas de `dust_json` (todas o parte de las de `cedar_session_find_dust`) quitadas: cada una, un
+/// retoque con su origen (0.5, DT085).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_remove_dust(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    dust_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let motas: Vec<cedar_develop::retoque::Mota> =
+            serde_json::from_str(unsafe { arg_str(dust_json, "dust_json") }?)
+                .map_err(|e| cedar_engine::Error::InvalidEdit(format!("las motas no se entienden: {e}")))?;
+        let d = s.0.remove_dust(&develop_doc(edit_json)?, &motas)?;
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(d).to_json());
+        Ok(())
+    })
+}
+
+/// Un clic o un arrastre de la herramienta de retocar (0.5, DT085). `points_json`, `[[x, y], …]` de 0 a 1 desde arriba a la
+/// izquierda de la vista; `radius`, en anchos de la vista. Con un solo punto sobre una mota de una película, se quita la mota
+/// entera, con su trazo; si no, lo marcado.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_retouch(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    points_json: *const c_char,
+    radius: f64,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let puntos: Vec<[f64; 2]> = serde_json::from_str(unsafe { arg_str(points_json, "points_json") }?)
+            .map_err(|e| cedar_engine::Error::InvalidEdit(format!("los puntos no se entienden: {e}")))?;
+        let d = s.0.retouch(&develop_doc(edit_json)?, &puntos, radius)?;
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(d).to_json());
+        Ok(())
+    })
+}
+
+/// Los retoques de `edit_json` donde se ven, en su orden, con la forma de `cedar_session_find_dust` (0.5, DT085).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_retouches_json(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let m = s.0.retouches(&develop_doc(edit_json)?)?;
+        put_string(
+            unsafe { out(out_json, "out_json") }?,
+            serde_json::to_string(&m).expect("los retoques se serializan"),
+        );
+        Ok(())
+    })
+}
+
+/// `edit_json` sin el retoque `index` (el de `cedar_session_retouches_json`), o sin ninguno si es negativo (0.5, DT085). Un
+/// índice que no existe, `CEDAR_ERR_INVALID_EDIT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_without_retouch(
+    edit_json: *const c_char,
+    index: i32,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = cedar_develop::retoque::sin(&develop_doc(edit_json)?, usize::try_from(index).ok())?;
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(d).to_json());
+        Ok(())
+    })
+}
+
 /// «Medir» de la conversión de un negativo color (B1): `neutral` distinto de 0, la media de la escena gris; 0, la escena
 /// con su color. Cambiarlo vuelve a medir el escaneo, como en Lightcraft. Sin un negativo color, `CEDAR_ERR_INVALID_EDIT`.
 #[unsafe(no_mangle)]
@@ -1170,8 +1306,9 @@ pub unsafe extern "C" fn cedar_session_capture_map(
         let doc = unsafe { edit_doc(edit_json) }?;
         let m = s.0.capture_map(&doc, max_side)?;
         let resumen = json(&m)?;
-        let datos = Box::new(RenderData::U8(m.codes));
-        let RenderData::U8(v) = &*datos else { unreachable!("se acaba de crear con U8") };
+        let mapa =
+            Arc::new(RenderBuffer { width: m.width, height: m.height, channels: 1, data: RenderData::U8(m.codes) });
+        let RenderData::U8(v) = &mapa.data else { unreachable!("se acaba de crear con U8") };
         let (data, len) = (v.as_ptr(), v.len());
         *o = CedarImageBuffer {
             width: m.width,
@@ -1183,7 +1320,7 @@ pub unsafe extern "C" fn cedar_session_capture_map(
             len,
             icc: ptr::null(),
             icc_len: 0,
-            owner: Box::into_raw(datos) as *mut std::ffi::c_void,
+            owner: Box::into_raw(Box::new(mapa)) as *mut std::ffi::c_void,
         };
         put_string(oj, resumen);
         Ok(())
@@ -1536,7 +1673,8 @@ pub unsafe extern "C" fn cedar_session_render(
             return Err(Fail::Arg(format!("bits = {bits}; sólo 8 o 16")));
         }
         let doc = unsafe { edit_doc(edit_json) }?;
-        let r = s.0.render(&doc, RenderRequest { max_side, bits: bits as u8, clip_overlay }, cancel_flag(cancel))?;
+        let r =
+            s.0.render_view(&doc, RenderRequest { max_side, bits: bits as u8, clip_overlay }, cancel_flag(cancel))?;
         empaquetar(r, o);
         Ok(())
     })
@@ -1544,14 +1682,13 @@ pub unsafe extern "C" fn cedar_session_render(
 
 /// Un revelado en el búfer de la frontera: los píxeles pasan a ser del búfer (los suelta `cedar_image_buffer_free`), el
 /// perfil sigue siendo de la sesión.
-fn empaquetar(r: cedar_develop::sesion::Rendered<'_>, o: &mut CedarImageBuffer) {
+fn empaquetar(r: cedar_develop::sesion::SharedView<'_>, o: &mut CedarImageBuffer) {
     let (icc, icc_len) = (r.icc.as_ptr(), r.icc.len());
     let buf = r.buffer;
     let (data, len, bpc) = match &buf.data {
         RenderData::U8(v) => (v.as_ptr(), v.len(), 8u32),
         RenderData::U16(v) => (v.as_ptr() as *const u8, v.len() * 2, 16u32),
     };
-    let owner = Box::into_raw(Box::new(buf.data));
     *o = CedarImageBuffer {
         width: buf.width,
         height: buf.height,
@@ -1562,7 +1699,8 @@ fn empaquetar(r: cedar_develop::sesion::Rendered<'_>, o: &mut CedarImageBuffer) 
         len,
         icc,
         icc_len,
-        owner: owner as *mut std::ffi::c_void,
+        // Compartido: la sesión puede guardarlo hasta contar su histograma (T043). Nadie lo escribe.
+        owner: Box::into_raw(Box::new(buf)) as *mut std::ffi::c_void,
     };
 }
 
@@ -1583,7 +1721,7 @@ pub unsafe extern "C" fn cedar_session_render_uncropped(
         let o = unsafe { out(out_buffer, "out_buffer") }?;
         let doc = unsafe { edit_doc(edit_json) }?;
         let r = s.0.render_sin_recorte(&doc, max_side, cancel_flag(cancel))?;
-        empaquetar(r, o);
+        empaquetar(r.into(), o);
         Ok(())
     })
 }

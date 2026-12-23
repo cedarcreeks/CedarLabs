@@ -10,7 +10,7 @@ limpiar() { hdiutil detach "$TMP/mnt" -quiet 2>/dev/null || true; rm -rf "$TMP";
 trap limpiar EXIT
 fallo() { echo "instalador: $*" >&2; exit 1; }
 [ -z "$(git -C "$RAIZ" status --porcelain)" ] || fallo "hay cambios sin commit"
-APP="$(bash "$RAIZ/scripts/empaquetar.sh")"
+APP="$(CEDAR_SIN_CAMARA=1 bash "$RAIZ/scripts/empaquetar.sh")"
 mkdir -p "$DIST" "$TMP/dmg" "$TMP/mnt"
 ditto "$APP" "$TMP/dmg/CedarLabs.app"
 ln -s /Applications "$TMP/dmg/Applications"
@@ -23,6 +23,7 @@ DENTRO="$TMP/mnt/CedarLabs.app"
 codesign --verify --strict --deep "$DENTRO" || fallo "la firma de la app del .dmg no vale"
 if codesign -d --entitlements - "$DENTRO" 2>/dev/null | grep -q get-task-allow; then fallo "es la app de las pruebas"; fi
 [ "$(plutil -extract CedarCommit raw "$DENTRO/Contents/Info.plist")" = "$(git -C "$RAIZ" rev-parse HEAD)" ] || fallo "no es de este commit"
+[ "$(plutil -extract CedarSinCamara raw "$DENTRO/Contents/Info.plist")" = true ] || fallo "ofrece la cámara, y Fujilink no se ha probado con una de verdad"
 grep -q "Lightcraft" "$DENTRO/Contents/Resources/LICENSES.txt" || fallo "no lleva las licencias"
 echo "instalador: CedarLabs $(plutil -extract CFBundleShortVersionString raw "$DENTRO/Contents/Info.plist"), $(lipo -archs "$DENTRO/Contents/MacOS/CedarLabs")"
 shasum -a 256 "$DIST/CedarLabs.dmg"

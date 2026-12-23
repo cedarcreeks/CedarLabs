@@ -439,6 +439,64 @@ int32_t cedar_session_pick_negative_gray(const CedarSession *s,
                                          char **out_json,
                                          char **err);
 
+// El juicio de un técnico de laboratorio sobre un negativo color (0.6, DT086): `{"lectura", "hallazgos": [{"id", "titulo",
+// "detalle", "arregla"}], "propone", "preset"}`. `propone`, si `cedar_session_lab_print` la mejora; `preset`, si además
+// pondría el preset «Noritsu». No cambia nada. En otro material, o si no se ve la base de la película,
+// `CEDAR_ERR_INVALID_EDIT`.
+int32_t cedar_session_judge_negative(const CedarSession *s,
+                                     const char *edit_json,
+                                     char **out_json,
+                                     char **err);
+
+// `edit_json` con la copia que haría un laboratorio (0.6, DT086): la conversión con su medida y los controles del negativo a
+// cero y, si la foto no tenía un aspecto, el preset «Noritsu». Lo demás se queda. Los errores, los de
+// `cedar_session_judge_negative`.
+int32_t cedar_session_lab_print(const CedarSession *s,
+                                const char *edit_json,
+                                char **out_json,
+                                char **err);
+
+// Las motas y pelusas que se ven dentro del recorte de `edit_json` (0.5, DT085), de la que más lo parece a la que menos:
+// `[{"puntos", "radio", "vista", "radio_vista", "pico", "nota"}]`. `vista` son los puntos del trazo de 0 a 1 desde arriba a
+// la izquierda de la vista, y `radio_vista` va en anchos de la vista; `puntos` y `radio` son los que recibe
+// `cedar_session_remove_dust`. `sensitivity`, de 0 a 100. No cambia nada. En una foto digital, `CEDAR_ERR_INVALID_EDIT`.
+int32_t cedar_session_find_dust(const CedarSession *s,
+                                const char *edit_json,
+                                double sensitivity,
+                                char **out_json,
+                                char **err);
+
+// `edit_json` con las motas de `dust_json` (todas o parte de las de `cedar_session_find_dust`) quitadas: cada una, un
+// retoque con su origen (0.5, DT085).
+int32_t cedar_session_remove_dust(const CedarSession *s,
+                                  const char *edit_json,
+                                  const char *dust_json,
+                                  char **out_json,
+                                  char **err);
+
+// Un clic o un arrastre de la herramienta de retocar (0.5, DT085). `points_json`, `[[x, y], …]` de 0 a 1 desde arriba a la
+// izquierda de la vista; `radius`, en anchos de la vista. Con un solo punto sobre una mota de una película, se quita la mota
+// entera, con su trazo; si no, lo marcado.
+int32_t cedar_session_retouch(const CedarSession *s,
+                              const char *edit_json,
+                              const char *points_json,
+                              double radius,
+                              char **out_json,
+                              char **err);
+
+// Los retoques de `edit_json` donde se ven, en su orden, con la forma de `cedar_session_find_dust` (0.5, DT085).
+int32_t cedar_session_retouches_json(const CedarSession *s,
+                                     const char *edit_json,
+                                     char **out_json,
+                                     char **err);
+
+// `edit_json` sin el retoque `index` (el de `cedar_session_retouches_json`), o sin ninguno si es negativo (0.5, DT085). Un
+// índice que no existe, `CEDAR_ERR_INVALID_EDIT`.
+int32_t cedar_develop_without_retouch(const char *edit_json,
+                                      int32_t index,
+                                      char **out_json,
+                                      char **err);
+
 // «Medir» de la conversión de un negativo color (B1): `neutral` distinto de 0, la media de la escena gris; 0, la escena
 // con su color. Cambiarlo vuelve a medir el escaneo, como en Lightcraft. Sin un negativo color, `CEDAR_ERR_INVALID_EDIT`.
 int32_t cedar_session_negative_balance(const CedarSession *s,

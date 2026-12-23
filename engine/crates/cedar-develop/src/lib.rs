@@ -23,12 +23,15 @@ pub mod lote;
 pub mod metadatos;
 pub mod nombres;
 pub mod perfiles;
+pub mod polvo;
 pub mod presets;
 pub mod receta;
 pub mod recetas_camara;
 pub mod recorte;
+pub mod retoque;
 pub mod salida;
 pub mod sesion;
+pub mod tecnico;
 
 pub use documento::{
     ASPECTOS, BALANCES, BW_PRESET, COLOUR_PRESET, DEFAULT_BORDER, Develop, Document, Interpretation, Material,

@@ -73,6 +73,13 @@ que enlaza (`Contents/Resources/LICENSES.txt`, lo junta `scripts/licencias.py --
 La app lleva dentro el programa `cedar-v100`, de [CedarScan](https://github.com/cedarcreeks/CedarScan) (MIT, del mismo autor). Enlaza `objc2`, `objc2-encode` y `objc2-foundation` (MIT) y
 `bitflags` (MIT o Apache-2.0). No lleva nada de Epson: el firmware del escáner sale de su driver, que tiene que estar instalado.
 
+## La cámara (T059)
+
+La ventana de las fotos de la cámara es [Fujilink](https://github.com/cedarcreeks/Fujilink) (MIT, del mismo autor). Cómo se habla
+con la cámara se aprendió de [fujikit](https://github.com/maam00/fujikit), [libfuji](https://github.com/petabyt/libfuji),
+[fuji-bridge](https://github.com/Th0rgal/fuji-bridge) y [FujiLink para Android](https://github.com/clearmingxi/FujiLink), todos MIT; no
+lleva ningún fichero suyo.
+
 ## Las fotos de muestra (T055)
 
 `app/Resources/muestras/`, dentro de la app. De [StockSnap](https://stocksnap.io/license), con licencia [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) (mirada en la página de cada una el 22-dic-2026), encontradas con Openverse y bajadas a 960 px de ancho, sin tocar. CC0 no pide citar al autor; se cita igual.

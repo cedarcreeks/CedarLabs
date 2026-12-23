@@ -254,6 +254,54 @@ public final class SesionMotor: @unchecked Sendable {
         return DocumentoRevelado(normalizado: tomar(j) ?? "")
     }
 
+    /// El juicio de un técnico de laboratorio sobre un negativo color (0.6, DT086): qué le pasa y si se propone corregirlo. No
+    /// cambia nada. En otro material, o si no se ve la base de la película, error.
+    public func juzgarNegativo(_ doc: DocumentoRevelado) throws -> JuicioNegativo {
+        var j: UnsafeMutablePointer<CChar>? = nil
+        try llamar { cedar_session_judge_negative(puntero, doc.json(), &j, $0) }
+        return try decodificar(JuicioNegativo.self, tomar(j))
+    }
+
+    /// El documento con la copia que haría un laboratorio: lo que propone `juzgarNegativo`.
+    public func copiaDeLaboratorio(_ doc: DocumentoRevelado) throws -> DocumentoRevelado {
+        var j: UnsafeMutablePointer<CChar>? = nil
+        try llamar { cedar_session_lab_print(puntero, doc.json(), &j, $0) }
+        return DocumentoRevelado(normalizado: tomar(j) ?? "")
+    }
+
+    /// Las motas y pelusas que se ven en el escaneo dentro del recorte (0.5, DT085), de la que más lo parece a la que menos.
+    /// No cambia nada. `sensibilidad`, de 0 a 100. La búsqueda se guarda: repetirla con otra sensibilidad es inmediata. En una
+    /// foto digital, error.
+    public func buscarMotas(_ doc: DocumentoRevelado, sensibilidad: Double) throws -> [Mota] {
+        var j: UnsafeMutablePointer<CChar>? = nil
+        try llamar { cedar_session_find_dust(puntero, doc.json(), sensibilidad, &j, $0) }
+        return try decodificar([Mota].self, tomar(j))
+    }
+
+    /// El documento con esas motas quitadas: cada una, un retoque.
+    public func quitarMotas(_ doc: DocumentoRevelado, _ motas: [Mota]) throws -> DocumentoRevelado {
+        let lista = String(decoding: try JSONEncoder().encode(motas), as: UTF8.self)
+        var j: UnsafeMutablePointer<CChar>? = nil
+        try llamar { cedar_session_remove_dust(puntero, doc.json(), lista, &j, $0) }
+        return DocumentoRevelado(normalizado: tomar(j) ?? "")
+    }
+
+    /// Un clic (un punto) o un arrastre de la herramienta de retocar: `puntos`, de 0 a 1 desde arriba a la izquierda de la
+    /// vista; `radio`, en anchos de la vista. Con un clic en una mota se quita entera; si no, lo marcado.
+    public func retocar(_ doc: DocumentoRevelado, puntos: [CGPoint], radio: Double) throws -> DocumentoRevelado {
+        let lista = String(decoding: try JSONEncoder().encode(puntos.map { [Double($0.x), Double($0.y)] }), as: UTF8.self)
+        var j: UnsafeMutablePointer<CChar>? = nil
+        try llamar { cedar_session_retouch(puntero, doc.json(), lista, radio, &j, $0) }
+        return DocumentoRevelado(normalizado: tomar(j) ?? "")
+    }
+
+    /// Los retoques del documento donde se ven, en su orden.
+    public func retoques(_ doc: DocumentoRevelado) throws -> [Mota] {
+        var j: UnsafeMutablePointer<CChar>? = nil
+        try llamar { cedar_session_retouches_json(puntero, doc.json(), &j, $0) }
+        return try decodificar([Mota].self, tomar(j))
+    }
+
     /// «Medir» de un negativo color (B1): `neutra`, la media de la escena gris; si no, la escena con su color. Cambiarlo
     /// vuelve a medir el escaneo, como en Lightcraft. En otro material, error.
     public func conMedida(neutra: Bool, _ doc: DocumentoRevelado) throws -> DocumentoRevelado {

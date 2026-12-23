@@ -177,6 +177,13 @@ public struct DocumentoRevelado: Equatable, Sendable, DocumentoMotor {
         return DocumentoRevelado(normalizado: tomar(j) ?? "")
     }
 
+    /// El documento sin el retoque `i` (el de `SesionMotor.retoques`), o sin ninguno si es `nil` (0.5, DT085).
+    public func sinRetoque(_ i: Int?) throws -> DocumentoRevelado {
+        var j: UnsafeMutablePointer<CChar>? = nil
+        try llamar { cedar_develop_without_retouch(texto, Int32(i ?? -1), &j, $0) }
+        return DocumentoRevelado(normalizado: tomar(j) ?? "")
+    }
+
     /// El documento sin la base elegida con el cuentagotas: vuelve a la medida (D7). Sin conversión, error.
     public func sinBaseElegida() throws -> DocumentoRevelado {
         var j: UnsafeMutablePointer<CChar>? = nil
@@ -986,6 +993,58 @@ public struct GuiaRecorte: Decodable, Identifiable, Equatable, Sendable {
         try llamar { cedar_develop_crop_guide_paths_json(id, UInt8(orientacion & 3), ancho, alto, &j, $0) }
         let l = try decodificar([[[Double]]].self, tomar(j))
         return l.map { $0.map { CGPoint(x: $0[0], y: $0[1]) } }
+    }
+}
+
+/// Lo que dice de un negativo color un técnico de laboratorio (0.6, DT086).
+public struct JuicioNegativo: Codable, Equatable, Sendable {
+    /// Las densidades leídas sobre la base de la película, por canal.
+    public struct Lectura: Codable, Equatable, Sendable {
+        public let base, media, negro, blanco: [Double]
+        public let vacio: Double
+        public let foto: [Double]
+    }
+
+    public struct Hallazgo: Codable, Equatable, Sendable, Identifiable {
+        public let id: String
+        public let titulo: String
+        public let detalle: String
+        /// Si la copia del laboratorio lo arregla; si no, está en la película.
+        public let arregla: Bool
+    }
+
+    public let lectura: Lectura
+    public let hallazgos: [Hallazgo]
+    public let propone: Bool
+    /// Si la propuesta pone también el preset «Noritsu».
+    public let preset: Bool
+}
+
+/// Una mota o una pelusa que se propone quitar, o un retoque ya puesto (0.5, DT085). `puntos` y `radio` son los del motor;
+/// `vista`, el trazo de 0 a 1 desde arriba a la izquierda de la vista, y `radio_vista`, en anchos de la vista.
+public struct Mota: Codable, Equatable, Sendable {
+    public let puntos: [[Double]]
+    public let radio: Double
+    public let vista: [[Double]]
+    public let radio_vista: Double
+    public let pico: Double
+    public let nota: Double
+
+    public init(puntos: [[Double]], radio: Double, vista: [[Double]], radio_vista: Double, pico: Double, nota: Double) {
+        (self.puntos, self.radio, self.vista, self.radio_vista, self.pico, self.nota) = (puntos, radio, vista, radio_vista, pico, nota)
+    }
+
+    /// La distancia de un punto de la vista al trazo, en anchos de la vista. `aspecto`, su alto entre su ancho.
+    public func distancia(x: Double, y: Double, aspecto: Double) -> Double {
+        let t = vista.filter { $0.count == 2 }.map { (x: $0[0], y: $0[1] * aspecto) }
+        let p = (x: x, y: y * aspecto)
+        guard let a = t.first else { return .infinity }
+        if t.count == 1 { return hypot(p.x - a.x, p.y - a.y) }
+        return zip(t, t.dropFirst()).map { a, b in
+            let (dx, dy) = (b.x - a.x, b.y - a.y), l = dx * dx + dy * dy
+            let k = l > 0 ? min(max(((p.x - a.x) * dx + (p.y - a.y) * dy) / l, 0), 1) : 0
+            return hypot(p.x - a.x - k * dx, p.y - a.y - k * dy)
+        }.min() ?? .infinity
     }
 }
 

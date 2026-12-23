@@ -19,7 +19,7 @@ struct Darkroom: View {
                       // El «antes» a pantalla completa es otro revelado: el cuentagotas, sólo sobre el de la foto.
                       cuentagotas: (m.cuentagotasBase || m.cuentagotasGris) && !m.verAntes && !m.herramientaRecorte
                           ? { m.elegirConCuentagotas(x: $0, y: $1) } : nil,
-                      recorte: capaRecorte)
+                      recorte: capaRecorte, retoque: capaRetoque)
                     // Con la división, el visor ya pone «Antes» y «Después» a cada lado; a pantalla completa, se dice aquí.
                     .overlay(alignment: .topLeading) {
                         if m.verAntes { EtiquetaVisor(texto: m.nombreAntes) }
@@ -107,6 +107,7 @@ struct Inspector: View {
                 if m.carreteDeLaActiva != nil { InterpretacionDelCarrete(m: m) }
                 MaterialEInterpretacion(m: m)
                 SeccionRecorte(m: m)
+                SeccionRetocar(m: m)
                 if let presets = Modelo.presets { SeccionPresets(m: m, presets: presets) }
                 if !Modelo.recetasCamara.isEmpty { SeccionRecetasCamara(m: m) }
                 ForEach(m.secciones.filter { !$0.interpretacion }) { s in SeccionRevelado(m: m, s: s) }
@@ -239,6 +240,7 @@ struct MaterialEInterpretacion: View {
                             .foregroundStyle(.orange).font(.callout)
                     }
                 }
+                if r.material == "negative_colour" { TecnicoDeLaboratorio(m: m) }
                 Picker("Perfil del original", selection: Binding(
                     get: { r.asignado?.rawValue ?? "" },
                     set: { m.asignar($0.isEmpty ? nil : EspacioColor(rawValue: $0)) })) {

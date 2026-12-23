@@ -32,6 +32,9 @@ final class Modelo {
     /// El escáner (B2, DT063): la ventana de CedarScan, creada la primera vez que se abre y viva mientras la app.
     var escaner: AppModel?
     var hojaEscaner = false
+    /// La cámara (T059, `ModeloCamara.swift`): la ventana de Fujilink, creada la primera vez que se abre.
+    let camara = FotosDeLaCamara()
+    var hojaCamara = false
     /// La ventana de muestras (T055): qué enseña, y la petición de abrirla.
     let muestras = ModeloMuestras()
     var hojaMuestras = false
@@ -83,6 +86,7 @@ final class Modelo {
     /// Las filas de los controles, para saber en cuál cae un clic, y quien escucha los clics.
     @ObservationIgnored let filas = NSHashTable<FilaDeControl.Vista>.weakObjects()
     @ObservationIgnored var monitorClics: Any?
+    @ObservationIgnored var monitorTeclas: Any?
     @ObservationIgnored var pulsacion: Pulsacion?
     /// El documento de la versión actual de la foto: el de 0.1 (exposición y contraste) o el revelado de 0.2 (I13.1).
     private(set) var documento: Documento = .proceso1(.neutro) {
@@ -98,6 +102,7 @@ final class Modelo {
             // El «antes» de 0.2 depende de la interpretación: si cambia mientras se enseña, se vuelve a pedir (D1).
             if mostrandoAntes, documentoAntes != antesPedido { pedirOriginal() }
             ponerAlDiaCeldas()
+            if herramientaRetocar { retoquesAlDia() }
         }
     }
     /// El perfil y el tratamiento del documento de 0.2 (I13.2), como los ve el motor; `nil` con uno de 0.1.
@@ -153,6 +158,31 @@ final class Modelo {
     var marcaRecorte = false { didSet { pedirRevelado() } }
     /// La herramienta de recorte (I13.5, G3, DT046): abierta, la vista es la foto entera sin recortar con el recorte encima.
     var herramientaRecorte = false { didSet { if herramientaRecorte != oldValue { recorteAbiertoOCerrado() } } }
+    /// El juicio del negativo que se ve y su propuesta (0.6, DT086, `ModeloTecnico.swift`).
+    var tecnico: JuicioDeFoto?
+    /// El técnico en las fotos elegidas: por dónde va, y qué hizo la última vez.
+    var tecnicoEnLote: TecnicoEnLote?
+    var ultimoTecnicoEnLote: InformeTecnico?
+    /// La herramienta de retocar (0.5, DT085, `ModeloRetocar.swift`): buscar motas, quitarlas con un clic o arrastrando.
+    var herramientaRetocar = false { didSet { if herramientaRetocar != oldValue { retocarAbiertoOCerrado() } } }
+    /// Las motas que se proponen quitar (no están en el documento) y los retoques del documento, donde se ven.
+    var motas: [Mota] = []
+    var retoques: [Mota] = []
+    var sensibilidadMotas = 50.0 { didSet { if sensibilidadMotas != oldValue, motasBuscadas { retoquesAlDia() } } }
+    /// El radio de lo que se quita a mano, en tanto por ciento del ancho de la vista.
+    var tamanoRetoque = 0.5
+    var motasBuscadas = false
+    var buscandoMotas = false
+    /// Si se ven las marcas de los retoques y de las propuestas.
+    var marcasRetoque = true
+    /// El trazo que se está arrastrando, de 0 a 1 en la vista.
+    var trazoRetoque: [CGPoint]?
+    /// Las propuestas que ya se descartaron, por sus puntos: no se vuelven a proponer.
+    @ObservationIgnored var motasDescartadas: [[[Double]]] = []
+    /// Los retoques que aún no han acabado, en fila: ningún clic se pierde.
+    @ObservationIgnored var colaRetoque: Task<Void, Never>?
+    @ObservationIgnored var tareaMotas: Task<Void, Never>?
+    @ObservationIgnored var motasPendientes = false
     /// La guía de composición del recorte (un id de `GuiaRecorte`; tercios por defecto, como Lightcraft) y su orientación
     /// (0–3: refleja el triángulo y la espiral).
     var guiaRecorte = "thirds"
@@ -248,7 +278,7 @@ final class Modelo {
     var undoManager: UndoManager?
 
     private(set) var biblioteca: BibliotecaMotor?
-    private var revelador: Revelador?
+    private(set) var revelador: Revelador?
     /// La sesión del motor de la foto que se ve (para los análisis de otras extensiones: la geometría, G4).
     var sesionMotor: SesionMotor? { revelador?.sesion }
     private var reveladorOriginal: Revelador?
@@ -382,6 +412,8 @@ final class Modelo {
         cuentagotasBase = false
         cuentagotasGris = false
         herramientaRecorte = false
+        herramientaRetocar = false
+        tecnico = nil
         gestoRecorte = nil
         cargando = true
         defer { cargando = false }
@@ -470,7 +502,7 @@ final class Modelo {
         avisoRecorte = nil
         herramientaEnderezar = false
         lineaEnderezar = nil
-        if herramientaRecorte { (cuentagotasBase, cuentagotasGris) = (false, false) }
+        if herramientaRecorte { (cuentagotasBase, cuentagotasGris, herramientaRetocar) = (false, false, false) }
         teclasRecorte(herramientaRecorte)
         zoom(.ajustar)
         pedirRevelado()
@@ -479,9 +511,19 @@ final class Modelo {
     /// SwiftUI sólo pone al día las opciones de un menú cuando se abre: si «Foto» o «Vista» se miraron con una hoja delante,
     /// sus atajos (← y →, `\`, `y`, `j`, `r`) se quedaban desactivados al cerrarla hasta volver a abrir ese menú (22-dic). Se
     /// piden de nuevo, en la vuelta siguiente: en ésta SwiftUI aún tiene lo de antes.
-    static func ponerMenusAlDia() {
-        DispatchQueue.main.async {
-            for i in NSApp.mainMenu?.items ?? [] { if let s = i.submenu { s.delegate?.menuNeedsUpdate?(s) } }
+    static func ponerMenusAlDia() { DispatchQueue.main.async { menusAlDia() } }
+
+    static func menusAlDia() {
+        for i in NSApp.mainMenu?.items ?? [] { if let s = i.submenu { s.delegate?.menuNeedsUpdate?(s) } }
+    }
+
+    /// Lo mismo pasa con todo lo que activa una opción: mirar «Vista» sin foto y abrir una dejaba muertas R, Q, J e Y (23-dic).
+    /// Cada tecla encuentra los menús al día, sin tener que acordarse de qué los cambia.
+    func vigilarTeclas() {
+        guard monitorTeclas == nil else { return }
+        monitorTeclas = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            if !e.isARepeat { MainActor.assumeIsolated { Modelo.menusAlDia() } }
+            return e
         }
     }
 

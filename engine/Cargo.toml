@@ -3,9 +3,9 @@ resolver = "3"
 members = ["crates/*"]
 
 # La versión de CedarLabs, en un solo sitio: la de todos los crates, la que apunta cada documento y la del .app
-# (`empaquetar.sh` la escribe «0.2 beta 1»).
+# (`empaquetar.sh` la escribe «0.2 beta 2»).
 [workspace.package]
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 
 # El crate de la GPU de Lightcraft, de su copia parcheada (`vendor/lightcraft-gpu`, ORIGEN.md): el modelo de ruido calculado
 # antes de un arrastre y los núcleos de la reducción de ruido de color conjunta, con los mismos bits que los suyos (T038,

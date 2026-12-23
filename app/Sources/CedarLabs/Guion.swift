@@ -182,7 +182,7 @@ final class Guion {
 
     /// Elige una opción de la barra de menús por su ruta de títulos («Foto», «Mover al carrete», «Rollo 1»), como el ratón:
     /// valida el menú (lo que haría abrirlo) y, si la opción está activa, la ejecuta. Devuelve si la ejecutó.
-    private func elegirEnMenus(_ ruta: [String]) -> Bool {
+    func elegirEnMenus(_ ruta: [String]) -> Bool {
         var menu = NSApp.mainMenu, abiertos: [NSMenu] = []
         defer { abiertos.reversed().forEach(cerrarMenu) }
         for (k, titulo) in ruta.enumerated() {
@@ -408,11 +408,14 @@ final class Guion {
                 await deslizadoresB4(m)
             case "b2": await escaneoB2(m)
             case "t055": await muestraIgualT055(m)
+            case "motas": await retocarDT085(m)
+            case "tecnico": await tecnicoDT086(m)
+            case "camara": await camaraT059(m)
             case "t018": await verticalT018(m)
             case "t046":
                 await flechasT046(m, digital: p3)
                 await proporcionesT049(m)
-            default: exige(false, "CEDAR_GUION_SOLO=\(solo): no es t020, a8, t037, b1, t041, t024, b4, b2, t046, t055 ni t018")
+            default: exige(false, "CEDAR_GUION_SOLO=\(solo): no es t020, a8, t037, b1, t041, t024, b4, b2, t046, t055, motas, tecnico, camara ni t018")
             }
             }
             return
@@ -555,6 +558,9 @@ final class Guion {
         // Al final: importa una cuarta foto, y lo de antes cuenta con tres.
         await negativoColorB1(m, neg: neg)
         await portanegativosT041(m)
+        await retocarDT085(m)
+        await tecnicoDT086(m)
+        await camaraT059(m)
         await muestraIgualT055(m)
         await verticalT018(m)
 

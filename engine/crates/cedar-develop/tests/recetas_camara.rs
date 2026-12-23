@@ -62,7 +62,10 @@ fn admite(menu: &str, valor: &str) -> bool {
 #[test]
 fn f1_cada_receta_senala_un_preset_que_existe() {
     let mut ids = BTreeSet::new();
-    assert_eq!(RECETAS.map(|r| r.preset), ["cl.eggers", "cl.wes-anderson", "cl.tri-x", "cl.double-x"]);
+    assert_eq!(
+        RECETAS.map(|r| r.preset),
+        ["cl.eggers", "cl.eggers-color", "cl.wes-anderson", "cl.tri-x", "cl.double-x"]
+    );
     for r in &RECETAS {
         assert!(ids.insert(r.id), "{}: id repetido", r.id);
         let p = presets::preset(r.preset).unwrap_or_else(|| panic!("{}: no hay preset {}", r.id, r.preset));
@@ -144,6 +147,17 @@ fn la_de_wes_anderson_va_hacia_donde_va_su_preset() {
     assert_eq!((v("COLOR CHROME EFFECT"), v("COLOR CHROME FX BLUE")), ("OFF", "OFF"));
     assert_eq!((v("WHITE BALANCE"), v("WB SHIFT")), ("DAYLIGHT", "R +2, B -4"));
     assert!(v("EXPOSURE COMPENSATION").starts_with('+'));
+}
+
+/// La de «Eggers en color» (T062) hace lo que su preset: apagada, suave en las luces y algo fría.
+#[test]
+fn la_de_eggers_en_color_va_hacia_donde_va_su_preset() {
+    let r = RECETAS.iter().find(|r| r.preset == "cl.eggers-color").unwrap();
+    let v = |menu: &str| r.ajustes.iter().find(|a| a.menu == menu).unwrap().valor;
+    assert_eq!(v("FILM SIMULATION"), "ETERNA/CINEMA");
+    assert!(v("COLOR").parse::<i32>().unwrap() <= -2 && v("TONE CURVE: HIGHLIGHTS").starts_with('-'));
+    assert_eq!((v("WHITE BALANCE"), v("WB SHIFT")), ("DAYLIGHT", "R -1, B +1"));
+    assert!(v("EXPOSURE COMPENSATION").starts_with('-'));
 }
 
 /// Una receta en color lleva COLOR; una en blanco y negro no: en la cámara no hace nada.

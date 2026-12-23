@@ -1,13 +1,22 @@
 {
-  "originHash" : "e2086df99cb9029142ebee66060e76ebd64ef8bfcdcbbad9f9fcc99e1fcfdf06",
+  "originHash" : "cf8245525c0c0beb3ed5ca86c2d3fe08d068ca8af1e5888c4ec5ff5b23078ff3",
   "pins" : [
     {
       "identity" : "cedarscan",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/cedarcreeks/CedarScan.git",
       "state" : {
-        "revision" : "4e32575329aed3640a5979dce3875d454cd1c6c8",
-        "version" : "0.5.1"
+        "revision" : "85a626063f978c6079c0effa2653914fb15d3f2b",
+        "version" : "0.5.3"
+      }
+    },
+    {
+      "identity" : "fujilink",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/cedarcreeks/Fujilink.git",
+      "state" : {
+        "branch" : "0b4cc4a",
+        "revision" : "0b4cc4afccf876b51ac65d4f5a715c21bc7471c6"
       }
     }
   ],

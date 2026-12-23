@@ -8,7 +8,7 @@ keeping the copyright notice. It comes with no warranty. The third-party code it
 
 ## What the MIT licence does not cover
 
-**The CedarLabs and CedarScan names and symbol** (the icon, `brand/`, and the names in the app and the docs) identify this
+**The CedarLabs, CedarScan and Fujilink names and symbols** (the icon, `brand/`, and the names in the app and the docs) identify this
 project and its author. They are not licensed under MIT: a fork or a derived app needs its own name and icon. You may say
 it is *based on CedarLabs*.
 
@@ -27,7 +27,7 @@ CedarLabs is **not made by, endorsed by or affiliated with** any of the companie
 
 ---
 
-**En español.** El código es MIT; el nombre y el símbolo de CedarLabs y CedarScan, no (un fork lleva los suyos). CedarLabs no
+**En español.** El código es MIT; los nombres y símbolos de CedarLabs, CedarScan y Fujilink, no (un fork lleva los suyos). CedarLabs no
 es de ninguna de las empresas o personas que nombra, ni está avalada por ellas ni afiliada a ellas: los nombres son marcas
 de sus dueños y sólo dicen con qué funciona o a qué recuerda un ajuste. Los presets con nombre de película, de escáner de
 laboratorio o de director son ajustes propios.

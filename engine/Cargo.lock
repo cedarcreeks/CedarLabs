@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "cedar-bridge"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "cbindgen",
  "cedar-develop",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "cedar-develop"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "cedar-engine",
  "craft-naming",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "cedar-engine"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "criterion",
  "jpeg-encoder 0.7.1",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "cedar-library"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "cedar-develop",
  "cedar-engine",

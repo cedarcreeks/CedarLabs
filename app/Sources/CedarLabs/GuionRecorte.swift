@@ -108,18 +108,21 @@ extension Guion {
         return (info.width, info.height, antes)
     }
 
+    /// La opción de la barra de menús con ese título, tal como está (sin abrir su menú, que la pondría al día).
+    func opcionDeMenu(_ titulo: String, en menu: NSMenu? = NSApp.mainMenu) -> NSMenuItem? {
+        for i in menu?.items ?? [] {
+            if i.title == titulo { return i }
+            if let s = opcionDeMenu(titulo, en: i.submenu) { return s }
+        }
+        return nil
+    }
+
     /// Diagnóstico de los menús: si cada opción existe en la barra, si está activa y su tecla, y si la app tiene el foco.
     func estadoMenusG3() -> String {
         var r: [String] = []
-        func buscar(_ menu: NSMenu?, _ titulo: String) -> NSMenuItem? {
-            for i in menu?.items ?? [] {
-                if i.title == titulo { return i }
-                if let s = buscar(i.submenu, titulo) { return s }
-            }
-            return nil
-        }
-        for titulo in ["Recortar y enderezar", "Cerrar la herramienta de recorte", "Cambiar la guía", "Girar a la derecha"] {
-            if let i = buscar(NSApp.mainMenu, titulo) { r.append("\(titulo)=\(i.isEnabled ? "sí" : "no")[\(i.keyEquivalent)]") }
+        for titulo in ["Recortar y enderezar", "Cerrar la herramienta de recorte", "Cambiar la guía", "Girar a la derecha",
+                       "Quitar motas y retocar", "Cerrar la herramienta de retocar"] {
+            if let i = opcionDeMenu(titulo) { r.append("\(titulo)=\(i.isEnabled ? "sí" : "no")[\(i.keyEquivalent)]") }
         }
         return "activa \(NSApp.isActive) clave \(NSApp.keyWindow != nil) " + r.joined(separator: " ")
     }

@@ -814,6 +814,8 @@ func ejecutar() async {
     await comprobarMuestras()
     comprobarNegativoAvanzado()
     comprobarNegativoColor()
+    comprobarMotas()
+    comprobarTecnico()
     comprobarOpcionesDeSalida()
     comprobarRecetasDeExportacion()
     comprobarLotes()
@@ -991,10 +993,10 @@ func comprobarPresets() {
     seccion("presets de fábrica por la frontera (I13.2, D4)")
     do {
         let l = try Presets.lista()
-        exige(l.grupos.count == 11 && l.presets.count == 46, "cuántos: \(l.grupos.count) grupos, \(l.presets.count) presets")
+        exige(l.grupos.count == 11 && l.presets.count == 47, "cuántos: \(l.grupos.count) grupos, \(l.presets.count) presets")
         exige(l.grupos.map(\.id).first == "Color" && l.grupos.first(where: { $0.id == "B&W" })?.nombre == "Blanco y negro",
               "los grupos: \(l.grupos.prefix(3))")
-        exige(l.grupos.reduce(0) { $0 + l.de($1.id).count } == 46, "cada preset en un grupo de la lista")
+        exige(l.grupos.reduce(0) { $0 + l.de($1.id).count } == 47, "cada preset en un grupo de la lista")
         let neutro = try DocumentoRevelado.neutro()
         // «Color vivo» (Vivid Pop) lleva el contraste a 18; la cantidad se compone sobre el documento dado.
         for (cantidad, esperado) in [(100.0, 18.0), (50.0, 9.0), (200.0, 36.0)] {
@@ -1012,10 +1014,10 @@ func comprobarPresets() {
         }
         // T050: cada receta de cámara señala un preset de la lista, y su ficha llega entera.
         let recetas = try RecetaCamara.lista()
-        exige(recetas.map(\.nombre) == ["Eggers", "Wes Anderson", "Estilo Tri-X", "Estilo Double-X"], "las recetas: \(recetas.map(\.nombre))")
+        exige(recetas.map(\.nombre) == ["Eggers", "Eggers en color", "Wes Anderson", "Estilo Tri-X", "Estilo Double-X"], "las recetas: \(recetas.map(\.nombre))")
         for r in recetas {
             exige(l.presets.first { $0.id == r.preset }?.nombre == r.nombre, "«\(r.nombre)» señala \(r.preset)")
-            exige(r.ajustes.count == (r.nombre == "Wes Anderson" ? 16 : 15) && r.ajustes.first?.menu == "FILM SIMULATION" && !r.probada, "la ficha de «\(r.nombre)»: \(r.ajustes.count)")
+            exige(r.ajustes.count == (["Wes Anderson", "Eggers en color"].contains(r.nombre) ? 16 : 15) && r.ajustes.first?.menu == "FILM SIMULATION" && !r.probada, "la ficha de «\(r.nombre)»: \(r.ajustes.count)")
         }
         exige(recetas.first?.ajustes.first?.valor == "ACROS+G FILTER", "la simulación de Eggers")
     } catch { exige(false, "presets: \(error)") }
@@ -1048,7 +1050,7 @@ func comprobarMuestras() async {
             if let otro = vistos[clave] { exige(false, "«\(p?.nombre ?? "")» se ve igual que \(otro)") }
             vistos[clave] = p.map { "«\($0.nombre)»" } ?? "el original"
         }
-        exige(vistos.count == 47, "imágenes distintas: \(vistos.count) de 47")
+        exige(vistos.count == 48, "imágenes distintas: \(vistos.count) de 48")
         // Lo mismo que la foto en la biblioteca, en cada foto y con un estilo de cada clase.
         let lib = try BibliotecaMotor(ruta: tmp.appendingPathComponent("muestras.sqlite").path)
         let ajustes = #"{"light": {"contrast": 30.0}, "color": {"saturation": -20.0}}"#
@@ -1194,6 +1196,98 @@ func comprobarNegativoColor() {
             } catch let e as CedarError { exige(e.tipo == .edicionNoValida, "\(nombre): \(e.tipo)") }
         }
     } catch { exige(false, "negativo color: \(error)") }
+}
+
+/// 0.6, DT086: el juicio de un negativo y su copia, por CedarKit. El motor lo prueba `tests/tecnico.rs`; aquí, que llegue entero.
+func comprobarTecnico() {
+    seccion("técnico (DT086): el juicio de un negativo color, su copia y sus errores")
+    do {
+        let (w, h) = (360, 300)
+        let px = (0..<w * h).flatMap { i -> [UInt16] in
+            let (x, y) = (i % w, i / w)
+            let borde = x < 25 || y < 25 || x >= w - 25 || y >= h - 25
+            let d = borde ? 0 : 0.25 + 1.3 * Double(x - 25) / 310 + 0.2 * Double(y % 7) / 7
+            // el TIFF va en sRGB: la luz, con su curva
+            return zip([0.40, 0.147, 0.062], [0.82, 1, 1.15]).map { base, paso -> UInt16 in
+                let luz = base * pow(10, -paso * d)
+                return UInt16(65535 * (luz <= 0.0031308 ? 12.92 * luz : 1.055 * pow(luz, 1 / 2.4) - 0.055))
+            } + [65535]
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("tecnico-\(UUID().uuidString).tif")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try escribirTiff16(px, w, h, en: url)
+        let s = try SesionMotor(ruta: url.path)
+        let neutro = try DocumentoRevelado.neutro()
+        let nc = try s.medirNegativo(try neutro.conMaterial("negative_colour"))
+        let j = try s.juzgarNegativo(nc)
+        exige(j.propone && j.preset, "no propone nada: \(j)")
+        exige(j.hallazgos.contains { $0.id == "luz" && $0.arregla && $0.titulo == "Sale clara" && !$0.detalle.isEmpty }, "los hallazgos: \(j.hallazgos)")
+        exige(j.lectura.base.count == 3 && abs(j.lectura.base[1] - 0.147) < 0.003, "la base: \(j.lectura.base)")
+        exige(j.lectura.foto.count == 4 && j.lectura.foto[0] > 0.05 && j.lectura.foto[2] < 0.95, "dónde está la foto: \(j.lectura.foto)")
+        let copia = try s.copiaDeLaboratorio(nc)
+        exige(copia != nc, "la copia es el mismo documento")
+        let otra = try s.juzgarNegativo(copia)
+        exige(!otra.propone && !otra.preset, "la copia se vuelve a corregir: \(otra.hallazgos)")
+        exige(try s.copiaDeLaboratorio(copia) == copia, "repetir la copia la cambia")
+        for (nombre, f) in [("juzgar un digital", { _ = try s.juzgarNegativo(neutro) }),
+                            ("copiar un digital", { _ = try s.copiaDeLaboratorio(neutro) })] {
+            do {
+                try f()
+                exige(false, "\(nombre) pasó")
+            } catch let e as CedarError { exige(e.tipo == .edicionNoValida && e.mensaje.contains("negativo color"), "\(nombre): \(e)") }
+        }
+    } catch { exige(false, "técnico: \(error)") }
+}
+
+/// 0.5, DT085: buscar y quitar motas por CedarKit. El motor lo prueba `tests/retoque.rs`; aquí, que nada se pierda al pasar.
+func comprobarMotas() {
+    seccion("motas (DT085): buscar, quitar, un clic, dónde están y borrarlas")
+    do {
+        let (w, h) = (600, 400)
+        let motas = [(x: 150.0, y: 120.0), (x: 430.0, y: 280.0)]
+        let px = (0..<w * h).flatMap { i -> [UInt16] in
+            let (x, y) = (Double(i % w), Double(i / w))
+            let tapa = motas.contains { hypot(x - $0.x, y - $0.y) <= 3 } ? 0.2 : 0
+            let d = 0.05 + 0.15 * x / Double(w) + 0.004 * Double(i * 7 % 5) + tapa
+            return [0.9, 0.7, 0.55].map { UInt16(65535 * $0 * pow(10, -d)) } + [65535]
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("motas-\(UUID().uuidString).tif")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try escribirTiff16(px, w, h, en: url)
+        let s = try SesionMotor(ruta: url.path)
+        let neutro = try DocumentoRevelado.neutro()
+        let nc = try s.medirNegativo(try neutro.conMaterial("negative_colour"))
+        let vistas = try s.buscarMotas(nc, sensibilidad: 50)
+        exige(vistas.count == 2, "se proponen \(vistas.count) y son 2")
+        guard vistas.count == 2 else { return }
+        for p in motas {
+            let cerca = vistas.map { $0.distancia(x: (p.x + 0.5) / 600, y: (p.y + 0.5) / 400, aspecto: 400 / 600) }.min() ?? 1
+            exige(cerca * 600 < 1.5, "la de (\(p.x), \(p.y)) está a \(cerca * 600) píxeles")
+        }
+        let limpio = try s.quitarMotas(nc, vistas)
+        let puestos = try s.retoques(limpio)
+        // los números van y vuelven por JSON sin perder un bit
+        exige(puestos.map(\.puntos) == vistas.map(\.puntos) && puestos.map(\.radio) == vistas.map(\.radio), "los retoques no son las motas quitadas")
+        exige(try s.buscarMotas(limpio, sensibilidad: 50).isEmpty, "tras quitarlas se vuelven a proponer")
+        let clic = try s.retocar(nc, puntos: [CGPoint(x: vistas[0].vista[0][0], y: vistas[0].vista[0][1])], radio: 0.005)
+        exige(try s.retoques(clic).first?.puntos == vistas[0].puntos, "un clic en la mota no puso su retoque")
+        let trazo = [CGPoint(x: 0.2, y: 0.8), CGPoint(x: 0.3, y: 0.85), CGPoint(x: 0.4, y: 0.8)]
+        let pintado = try s.retoques(try s.retocar(limpio, puntos: trazo, radio: 0.01))
+        exige(pintado.count == 3 && pintado[2].vista.count == 3 && abs(pintado[2].radio_vista - 0.01) < 1e-9, "el trazo: \(pintado.last.map { "\($0)" } ?? "-")")
+        // la distancia a un trazo, a mano: en el medio de un tramo vertical y más allá de su punta
+        let m = Mota(puntos: [], radio: 0, vista: [[0.5, 0.2], [0.5, 0.6]], radio_vista: 0.01, pico: 0, nota: 0)
+        exige(abs(m.distancia(x: 0.6, y: 0.4, aspecto: 0.5) - 0.1) < 1e-12 && abs(m.distancia(x: 0.5, y: 0.8, aspecto: 0.5) - 0.1) < 1e-12, "la distancia al trazo")
+        exige(try s.retoques(try limpio.sinRetoque(0)).map(\.puntos) == [vistas[1].puntos], "borrar el primero no dejó el segundo")
+        exige(try limpio.sinRetoque(nil) == nc, "borrarlos todos no deja el documento de antes")
+        for (nombre, f) in [("buscar en un digital", { _ = try s.buscarMotas(neutro, sensibilidad: 50) }),
+                            ("borrar uno que no hay", { _ = try limpio.sinRetoque(2) }),
+                            ("retocar sin puntos", { _ = try s.retocar(nc, puntos: [], radio: 0.01) })] {
+            do {
+                try f()
+                exige(false, "\(nombre) pasó")
+            } catch let e as CedarError { exige(e.tipo == .edicionNoValida, "\(nombre): \(e.tipo)") }
+        }
+    } catch { exige(false, "motas: \(error)") }
 }
 
 func comprobarOpcionesDeSalida() {
@@ -1551,7 +1645,7 @@ func comprobarCantidadYFavoritas() {
         let neutro = try DocumentoRevelado.neutro()
         let ids = try GrupoAjustes.lista().map(\.id)
         let juegos: [[String]] = [["color", "light"], ["negative", "light"], ["profile", "treatment", "grain"], ids, ["masks", "crop"]]
-        var n = 0
+        var (n, conLuz) = (0, 0)
         for (k, p) in presets.enumerated() {
             let src = try neutro.conMaterial(["digital", "negative_bw"][k % 2]).conPreset(p.id, cantidad: 150)
             let dst = try neutro.conPreset(presets[(k + 5) % presets.count].id, cantidad: 80)
@@ -1561,10 +1655,14 @@ func comprobarCantidadYFavoritas() {
             let al0 = try dst.pegando(src, grupos: g, cantidad: 0)
             exige(al0.documento == dst && !al0.conversionSinPegar, "\(p.id), \(g): al 0 % cambió la foto")
             let medio = try dst.pegando(src, grupos: g, cantidad: 40)
-            exige(!g.contains("light") || medio.documento != dst, "\(p.id), \(g): al 40 % no cambió nada")
+            // Si la luz de los dos es la misma (dos presets que no la tocan), no hay nada que graduar.
+            if g.contains("light"), try dst.pegando(src, grupos: ["light"]).documento != dst {
+                exige(medio.documento != dst, "\(p.id), \(g): al 40 % no cambió nada")
+                conLuz += 1
+            }
             n += 1
         }
-        exige(n == presets.count && n >= 41, "sólo \(n) casos")
+        exige(n == presets.count && n >= 41 && conLuz >= 25, "sólo \(n) casos, \(conLuz) con luz que graduar")
         for c in [-1.0, 200.5] {
             do {
                 _ = try neutro.pegando(neutro, grupos: ["light"], cantidad: c)

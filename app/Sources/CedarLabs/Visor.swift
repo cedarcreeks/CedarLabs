@@ -21,6 +21,8 @@ struct Visor: NSViewRepresentable {
     var cuentagotas: ((Double, Double) -> Void)? = nil
     /// Con la herramienta de recorte abierta (I13.5, G3): lo que se dibuja encima y a quién van los gestos.
     var recorte: LienzoVisor.CapaRecorte? = nil
+    /// Con la de retocar (0.5, DT085), igual.
+    var retoque: LienzoVisor.CapaRetoque? = nil
 
     @MainActor final class Coordinador: NSObject {
         var ultimaPeticion = -1
@@ -62,6 +64,7 @@ struct Visor: NSViewRepresentable {
         doc.actualizar(editada: editada, original: original, comparar: comparar, division: division) { division = $0 }
         doc.cuentagotas = cuentagotas
         doc.recorte = recorte
+        doc.retoque = retoque
         if peticionZoom.1 != context.coordinator.ultimaPeticion, editada != nil {
             context.coordinator.ultimaPeticion = peticionZoom.1
             let cb = alCambiarAumento, zoom = peticionZoom.0
@@ -222,6 +225,29 @@ final class LienzoVisor: NSView {
             }
         }
     }
+    /// La herramienta de retocar (0.5, DT085): las motas propuestas, en amarillo; los retoques puestos, en blanco; y lo que se
+    /// está pintando. Los puntos van de 0 a 1 en la vista, desde arriba a la izquierda, y los radios, en anchos suyos.
+    struct CapaRetoque {
+        struct Dibujo: Equatable {
+            var propuestas: [Mota]
+            var retoques: [Mota]
+            var trazo: [CGPoint]
+            var radio: Double
+        }
+        var dibujo: Dibujo
+        /// Pulsar: el punto, el tamaño del lienzo, la tolerancia (6 px de pantalla) y si va con ⌥.
+        var empezar: (CGPoint, CGSize, CGFloat, Bool) -> Void
+        var mover: (CGPoint, CGSize) -> Void
+        var terminar: (CGSize) -> Void
+    }
+    var retoque: CapaRetoque? {
+        didSet {
+            if oldValue?.dibujo != retoque?.dibujo { repintarEncima() }
+            if (oldValue == nil) != (retoque == nil) || oldValue?.dibujo.radio != retoque?.dibujo.radio {
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+    }
     private var editada: CGImage?
     private var original: CGImage?
     private var comparar = false
@@ -262,7 +288,7 @@ final class LienzoVisor: NSView {
     }
     /// Sin nada que dibujar, la capa de encima no existe para la GPU (al tamaño del lienzo pesa como la foto).
     private func repintarEncima() {
-        encima.isHidden = recorte == nil && !(comparar && original != nil)
+        encima.isHidden = recorte == nil && retoque == nil && !(comparar && original != nil)
         if !encima.isHidden { encima.needsDisplay = true }
     }
 
@@ -281,6 +307,7 @@ final class LienzoVisor: NSView {
 
     private func dibujarEncima(_ ctx: CGContext) {
         if let r = recorte { dibujarRecorte(r.dibujo, en: ctx) }
+        if let r = retoque { dibujarRetoque(r.dibujo, en: ctx) }
         guard comparar, original != nil else { return }
         let x = bounds.width * division
         // La línea y el asa, del mismo grosor en pantalla a cualquier aumento.
@@ -297,6 +324,58 @@ final class LienzoVisor: NSView {
                         .foregroundColor: NSColor.white]
         ("Antes" as NSString).draw(at: CGPoint(x: x - 46 / a, y: visible.minY + 8 / a), withAttributes: etiqueta)
         ("Después" as NSString).draw(at: CGPoint(x: x + 8 / a, y: visible.minY + 8 / a), withAttributes: etiqueta)
+    }
+
+    private func dibujarRetoque(_ d: CapaRetoque.Dibujo, en ctx: CGContext) {
+        let a = enclosingScrollView?.magnification ?? 1
+        let camino = { (ps: [CGPoint]) -> CGPath in
+            let c = CGMutablePath()
+            c.addLines(between: ps.map { CGPoint(x: $0.x * self.bounds.width, y: $0.y * self.bounds.height) })
+            // un punto solo no tiene contorno: un tramo de nada, con las puntas redondas, es un círculo
+            if ps.count == 1, let p = ps.first { c.addLine(to: CGPoint(x: p.x * self.bounds.width + 0.01, y: p.y * self.bounds.height)) }
+            return c
+        }
+        // El contorno de cada marca, 3 px de pantalla por fuera de lo que cubre: que se vea lo que hay dentro.
+        for (lista, color, ancho) in [(d.retoques, NSColor.white.withAlphaComponent(0.75), 1.0), (d.propuestas, NSColor.systemYellow, 1.6)] {
+            for m in lista {
+                let r = max(m.radio_vista * bounds.width, 3 / a) + 3 / a
+                let c = camino(m.vista.map { CGPoint(x: $0[0], y: $0[1]) })
+                    .copy(strokingWithWidth: 2 * r, lineCap: .round, lineJoin: .round, miterLimit: 1).normalized(using: .winding)
+                ctx.addPath(c)
+                ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.5).cgColor)
+                ctx.setLineWidth((ancho + 1.4) / a)
+                ctx.strokePath()
+                ctx.addPath(c)
+                ctx.setStrokeColor(color.cgColor)
+                ctx.setLineWidth(ancho / a)
+                ctx.strokePath()
+            }
+        }
+        if !d.trazo.isEmpty {
+            ctx.addPath(camino(d.trazo))
+            ctx.setStrokeColor(NSColor.systemYellow.withAlphaComponent(0.45).cgColor)
+            ctx.setLineWidth(2 * d.radio * bounds.width)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            ctx.strokePath()
+        }
+    }
+
+    /// El cursor de retocar: un círculo del tamaño de lo que se quita, de 8 a 128 puntos de pantalla.
+    private func cursorRetoque(_ radio: Double) -> NSCursor {
+        let d = min(max(2 * radio * bounds.width * (enclosingScrollView?.magnification ?? 1), 8), 128)
+        let lado = d + 4
+        let img = NSImage(size: NSSize(width: lado, height: lado), flipped: false) { r in
+            let c = NSBezierPath(ovalIn: r.insetBy(dx: 2, dy: 2))
+            NSColor.black.withAlphaComponent(0.6).setStroke()
+            c.lineWidth = 2.5
+            c.stroke()
+            NSColor.white.setStroke()
+            c.lineWidth = 1
+            c.stroke()
+            return true
+        }
+        return NSCursor(image: img, hotSpot: NSPoint(x: lado / 2, y: lado / 2))
     }
 
     private func dibujarRecorte(_ d: CapaRecorte.Dibujo, en ctx: CGContext) {
@@ -359,6 +438,10 @@ final class LienzoVisor: NSView {
             addCursorRect(visibleRect, cursor: .crosshair)
             return
         }
+        if let r = retoque {
+            addCursorRect(visibleRect, cursor: cursorRetoque(r.dibujo.radio))
+            return
+        }
         guard comparar else { return }
         let x = bounds.width * division
         let a = enclosingScrollView?.magnification ?? 1
@@ -368,7 +451,7 @@ final class LienzoVisor: NSView {
     /// Con el cuentagotas armado, el primer clic en la ventana ya elige aunque no sea la activa: si no, AppKit lo gasta en
     /// activarla y el clic se pierde (medido el 18-dic con el guion: app inactiva, el lienzo no recibía el clic).
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        cuentagotas != nil || recorte != nil || super.acceptsFirstMouse(for: event)
+        cuentagotas != nil || recorte != nil || retoque != nil || super.acceptsFirstMouse(for: event)
     }
 
     override func mouseDown(with e: NSEvent) {
@@ -383,16 +466,33 @@ final class LienzoVisor: NSView {
                       e.modifierFlags.contains(.command))
             return
         }
+        if let r = retoque, let p = enVista(e) {
+            r.empezar(p, bounds.size, 6 / (enclosingScrollView?.magnification ?? 1), e.modifierFlags.contains(.option))
+            return
+        }
         mover(e)
+    }
+    /// Dónde cae un evento en la vista, de 0 a 1.
+    private func enVista(_ e: NSEvent) -> CGPoint? {
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        let p = convert(e.locationInWindow, from: nil)
+        return CGPoint(x: min(max(p.x / bounds.width, 0), 1), y: min(max(p.y / bounds.height, 0), 1))
     }
     override func mouseDragged(with e: NSEvent) {
         if let r = recorte {
             r.mover(convert(e.locationInWindow, from: nil), bounds.size, e.modifierFlags.contains(.shift))
             return
         }
+        if let r = retoque {
+            if let p = enVista(e) { r.mover(p, bounds.size) }
+            return
+        }
         mover(e)
     }
-    override func mouseUp(with e: NSEvent) { recorte?.terminar() }
+    override func mouseUp(with e: NSEvent) {
+        recorte?.terminar()
+        retoque?.terminar(bounds.size)
+    }
     private func mover(_ e: NSEvent) {
         guard comparar, bounds.width > 0 else { return }
         let p = convert(e.locationInWindow, from: nil)

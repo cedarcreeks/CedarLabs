@@ -10,6 +10,9 @@ VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$RAIZ/engine/Cargo.toml" | head 
 [ -n "$VERSION" ] || { echo "empaquetar: no encuentro la versión del motor" >&2; exit 1; }
 # «0.2.0-beta.1» se enseña «0.2 beta 1»; la compilación es el número de commits, y el commit va entero en CedarCommit.
 VISIBLE="$(printf '%s' "$VERSION" | sed -E 's/^([0-9]+\.[0-9]+)\.0-beta\.([0-9]+)$/\1 beta \2/')"
+# CEDAR_SIN_CAMARA=1 (lo usa instalador.sh): la app no ofrece copiar de la cámara, hasta que Fujilink se pruebe con una de verdad.
+SIN_CAMARA=false
+[ "${CEDAR_SIN_CAMARA:-0}" != 1 ] || SIN_CAMARA=true
 COMPILACION="$(git -C "$RAIZ" rev-list --count HEAD)"
 COMMIT="$(git -C "$RAIZ" rev-parse HEAD)"
 [ -z "$(git -C "$RAIZ" status --porcelain -- app engine brand scripts)" ] || COMMIT="$COMMIT con cambios sin subir"
@@ -24,7 +27,11 @@ BIN="$(swift build -c release --package-path "$RAIZ/app" --show-bin-path "${SIN_
 
 # El driver propio del V100 (T044): el programa de la misma versión de CedarScan que pone la ventana. Ésta lo ofrece si lo
 # encuentra junto al ejecutable.
-V100="$(bash "$RAIZ/app/.build/checkouts/CedarScan/scripts/driver.sh")"
+CEDARSCAN="$RAIZ/app/.build/checkouts/CedarScan"
+# Al cambiar de versión, el gestor de paquetes de Swift deja su copia entera en sólo lectura, también lo ya compilado dentro
+# de ella, y cargo no puede ni abrir su cerrojo («Permission denied», 23-dic-2026). Sólo lo compilado: el código se queda así.
+[ ! -d "$CEDARSCAN/.build" ] || chmod -R u+w "$CEDARSCAN/.build"
+V100="$(bash "$CEDARSCAN/scripts/driver.sh")"
 [ -x "$V100" ] || { echo "empaquetar: no está el driver del V100: $V100" >&2; exit 1; }
 
 rm -rf "$APP"
@@ -55,11 +62,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>$VISIBLE</string>
   <key>CFBundleVersion</key><string>$COMPILACION</string>
   <key>CedarCommit</key><string>$COMMIT</string>
+  <key>CedarSinCamara</key><$SIN_CAMARA/>
   <key>CFBundleDevelopmentRegion</key><string>es</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Para copiar fotos de una cámara Fujifilm por la wifi de la propia cámara.</string>
 </dict>
 </plist>
 PLIST

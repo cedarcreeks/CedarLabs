@@ -6,6 +6,10 @@
 //! Con `digital:` delante, el fichero es una imagen positiva (una carta de color) y no se convierte; con `bn:`, un negativo
 //! de blanco y negro. La clave `controles` de unos ajustes, `{id: valor}`, mueve controles de la app (los `negative.…`).
 //!
+//! La clave `medida`, `{base, black, white, balance}` (cada una, tres números), cambia lo medido en el escaneo (T060), y con
+//! `"tecnico"` pone la de la copia de laboratorio; con
+//! `MEDIDAS=fichero` en el entorno, lo medido en cada foto se escribe ahí al empezar.
+//!
 //! Uso: cargo run --release -p cedar-develop --example ajusta_preset -- LADO F1.tif digital:CARTA.png …
 
 use std::io::{BufRead, Write};
@@ -36,6 +40,11 @@ fn main() {
             (s, d)
         })
         .collect();
+    if let Ok(ruta) = std::env::var("MEDIDAS") {
+        let v: Vec<_> =
+            fotos.iter().map(|(_, d)| d.interpretation.negative.as_ref().and_then(|n| n.measured)).collect();
+        std::fs::write(ruta, serde_json::to_string(&v).unwrap()).unwrap();
+    }
     let mut out = std::io::stdout().lock();
     for linea in std::io::stdin().lock().lines() {
         let pedidos: Vec<(usize, serde_json::Value)> = serde_json::from_str(&linea.unwrap()).unwrap();
@@ -43,6 +52,7 @@ fn main() {
             .into_par_iter()
             .map(|(i, mut settings)| {
                 let controles = settings.as_object_mut().and_then(|o| o.remove("controles"));
+                let medida = settings.as_object_mut().and_then(|o| o.remove("medida"));
                 let (s, d) = &fotos[i];
                 let p = Preset {
                     id: "x".into(),
@@ -58,6 +68,20 @@ fn main() {
                         d = d.with_negative_advanced(true).unwrap();
                     }
                     c.iter().for_each(|(id, v)| d.set(id, v.as_f64().unwrap()).unwrap());
+                }
+                if medida.as_ref().is_some_and(|m| m == "tecnico") {
+                    d = Develop { develop: d.develop.clone(), ..s.with_lab_print(&d).unwrap() };
+                } else if let Some(m) = medida {
+                    let n = d.interpretation.negative.as_mut().unwrap().measured.as_mut().unwrap();
+                    let tres = |k: &str, v: &mut [f64; 3]| {
+                        if let Some(x) = m.get(k) {
+                            *v = serde_json::from_value(x.clone()).unwrap();
+                        }
+                    };
+                    tres("base", &mut n.base);
+                    tres("black", &mut n.black);
+                    tres("white", &mut n.white);
+                    tres("balance", &mut n.balance);
                 }
                 d.validate().unwrap();
                 let req = RenderRequest { max_side, bits: 16, clip_overlay: false };

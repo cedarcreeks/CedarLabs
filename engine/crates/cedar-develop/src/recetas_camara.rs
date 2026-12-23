@@ -3,8 +3,8 @@
 //! Una receta no lleva ajustes de revelado: señala su preset ([`crate::presets`]), que es lo que se aplica a la foto. La
 //! ficha es para la X-T30 II, con las opciones y los nombres de su manual (fujifilm-dsc.com, «Image quality setting»).
 //! **Los valores son una traducción a ojo del preset**: ninguna se ha comparado con un JPEG de la cámara, y la ficha lo dice
-//! (`probada`). En color sólo está «Wes Anderson» (T051): sin pares, dice hacia dónde ir y no cuánto se
-//! parece. No se copia ninguna tabla de color de Fujifilm ni recetas de otros.
+//! (`probada`). En color están «Wes Anderson» (T051) y «Eggers en color» (T062): sin pares, dicen hacia dónde ir
+//! y no cuánto se parecen. No se copia ninguna tabla de color de Fujifilm ni recetas de otros.
 
 /// Un ajuste de la ficha: el menú de la cámara tal como sale en inglés, su nombre en español y el valor que se pone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +37,7 @@ const NOTA_CLARIDAD: &str = "Con la claridad distinta de 0, la cámara tarda má
 const NOTA_RAW: &str = "Con FINE + RAW te quedas también con la foto sin la receta.";
 
 /// Las recetas, en el orden de la app.
-pub const RECETAS: [RecetaCamara; 4] = [
+pub const RECETAS: [RecetaCamara; 5] = [
     RecetaCamara {
         id: "fuji.eggers",
         nombre: "Eggers",
@@ -65,6 +65,39 @@ pub const RECETAS: [RecetaCamara; 4] = [
             "El balance frío y su desplazamiento hacen de filtro. El manual no dice en texto hasta dónde llega el desplazamiento: si no llega a 5, pon el máximo.",
             NOTA_CLARIDAD,
             "La cámara no tiene el 1,19 : 1 de la película: se recorta aquí, en Recorte ▸ Proporción.",
+            NOTA_RAW,
+        ],
+        probada: false,
+    },
+    RecetaCamara {
+        id: "fuji.eggers-color",
+        nombre: "Eggers en color",
+        preset: "cl.eggers-color",
+        camara: "X-T30 II",
+        resumen: "Gris y apagado, como «La bruja»: cielo sin azul, verde muerto y la llama con su color.",
+        ajustes: &[
+            a("FILM SIMULATION", "Simulación", "ETERNA/CINEMA"),
+            a("GRAIN EFFECT", "Grano", "WEAK, SMALL"),
+            a("COLOR CHROME EFFECT", "Efecto Color Chrome", "OFF"),
+            a("COLOR CHROME FX BLUE", "Color Chrome en azules", "OFF"),
+            a("WHITE BALANCE", "Balance de blancos", "DAYLIGHT"),
+            a("WB SHIFT", "Ajuste del balance", "R -1, B +1"),
+            a("DYNAMIC RANGE", "Rango dinámico", "200%"),
+            a("TONE CURVE: HIGHLIGHTS", "Tono de las altas luces", "-1"),
+            a("TONE CURVE: SHADOWS", "Tono de las sombras", "0"),
+            a("COLOR", "Color", "-3"),
+            a("SHARPNESS", "Nitidez", "-1"),
+            a("HIGH ISO NR", "Reducción de ruido", "-4"),
+            a("CLARITY", "Claridad", "0"),
+            a("EXPOSURE COMPENSATION", "Compensación de exposición", "-1/3"),
+            a("IMAGE SIZE", "Formato", "3:2"),
+            a("IMAGE QUALITY", "Calidad", "FINE + RAW"),
+        ],
+        notas: &[
+            "La cámara apaga todos los colores a la vez: dejar la llama y quitar el azul y el verde sólo lo hace el preset.",
+            "El desplazamiento del balance es muy poco: con el cielo cubierto ya sale frío. Con velas, déjalo en DAYLIGHT.",
+            "El rango dinámico al 200% pide ISO 320 o más.",
+            "Sus días son de cielo cubierto, al amanecer o al anochecer: a pleno sol no se parece.",
             NOTA_RAW,
         ],
         probada: false,

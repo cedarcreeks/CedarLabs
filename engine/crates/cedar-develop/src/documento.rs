@@ -575,6 +575,26 @@ impl Develop {
         Develop { develop: DevelopSettings::default(), ..self.clone() }
     }
 
+    /// Si la foto no tiene aún un aspecto: de su revelado sólo se han tocado cosas de la foto (el encuadre, la óptica, los
+    /// retoques o el ruido) y ningún color ni tono (T060).
+    pub fn sin_aspecto(&self) -> bool {
+        let d = &self.develop;
+        let de_la_foto = DevelopSettings {
+            version: d.version,
+            process: d.process,
+            optics: d.optics,
+            geometry: d.geometry.clone(),
+            crop: d.crop,
+            orientation: d.orientation,
+            spots: d.spots.clone(),
+            red_eye: d.red_eye.clone(),
+            enhance: d.enhance.clone(),
+            detail: d.detail,
+            ..DevelopSettings::default()
+        };
+        *d == de_la_foto
+    }
+
     /// Si el revelado está por defecto (la interpretación puede ser cualquiera).
     pub fn is_neutral_develop(&self) -> bool {
         self.develop == DevelopSettings::default()
