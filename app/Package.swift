@@ -15,7 +15,7 @@ let package = Package(
     // La cámara (T059, DT087): la ventana de Fujilink, también del mismo autor. Por commit: va por delante de su versión publicada.
     dependencies: [
         .package(url: "https://github.com/cedarcreeks/CedarScan.git", exact: "0.5.3"),
-        .package(url: "https://github.com/cedarcreeks/Fujilink.git", revision: "6182b00839c1b0f39cc06cd05515a311e7d996a0"),
+        .package(url: "https://github.com/cedarcreeks/Fujilink.git", revision: "d5040c503351a1f8765b98d8af88694449299d73"),
     ],
     targets: [
         .systemLibrary(name: "CCedarBridge", path: "Sources/CCedarBridge"),
