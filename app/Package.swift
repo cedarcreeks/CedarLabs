@@ -12,11 +12,10 @@ let package = Package(
     platforms: [.macOS(.v15)],  // DT014
     products: [.executable(name: "CedarLabs", targets: ["CedarLabs"])],
     // El escáner (B2, DT063): la ventana de CedarScan (antes V100Scan), del mismo autor, sobre el driver ICA de Epson.
-    // La cámara (T059, DT087): la ventana de Fujilink, también del mismo autor. Por commit hasta que tenga una versión publicada:
-    // no la tendrá mientras no se haya probado con una cámara de verdad.
+    // La cámara (T059, DT087): la ventana de Fujilink, también del mismo autor. Por commit: va por delante de su versión publicada.
     dependencies: [
         .package(url: "https://github.com/cedarcreeks/CedarScan.git", exact: "0.5.3"),
-        .package(url: "https://github.com/cedarcreeks/Fujilink.git", revision: "0b4cc4a"),
+        .package(url: "https://github.com/cedarcreeks/Fujilink.git", revision: "6182b00839c1b0f39cc06cd05515a311e7d996a0"),
     ],
     targets: [
         .systemLibrary(name: "CCedarBridge", path: "Sources/CCedarBridge"),

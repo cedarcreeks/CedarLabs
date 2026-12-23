@@ -36,7 +36,7 @@ struct CedarLabsApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("Importar…") { m.dialogoImportar() }.keyboardShortcut("o")
                 Button("Escanear…") { m.abrirEscaner() }.keyboardShortcut("o", modifiers: [.command, .shift])
-                if !Modelo.sinCamara { Button("Fotos de la cámara…") { m.abrirCamara() } }
+                Button("Fotos de la cámara…") { m.abrirCamara() }
                 Button("Exportar…") { m.abrirHojaExportar() }.keyboardShortcut("e").disabled(!m.hayFoto || m.lote != nil)
                 Divider()
                 Button("Importar presets de Lightroom…") { m.dialogoImportarPresets() }
@@ -136,17 +136,15 @@ struct CedarLabsApp: App {
                 Divider()
                 Button("Muestras de presets y recetas") { m.abrirMuestras() }.keyboardShortcut("m", modifiers: [.command, .shift])
                 Divider()
-                Button("Studio") { m.espacio = .studio }.keyboardShortcut("1", modifiers: [.command, .option])
-                Button("Darkroom") { m.espacio = .darkroom }.keyboardShortcut("2", modifiers: [.command, .option])
+                // ⌥⌘ y el sitio de cada una en la barra.
+                ForEach(Array(Modelo.Espacio.allCases.enumerated()), id: \.element) { i, e in
+                    Button(e.rawValue) { m.espacio = e }.keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: [.command, .option])
+                }
                 Divider()
             }
         }
         // El escáner (B2, DT063), en su ventana como Epson Scan: la abre `m.abrirEscaner()` (Studio, el menú, el guion).
         Window("Escanear", id: "escaner") { VentanaEscaner(m: m) }
-        // La cámara (T059), en la suya: la abre `m.abrirCamara()`.
-        Window("Fotos de la cámara", id: "camara") { VentanaCamara(m: m).tint(Tema.cedro) }
-            .defaultSize(width: 1120, height: 760)
-            .commandsRemoved()  // sin su entrada en «Ventana»: se abre desde «Archivo», y sólo si esta versión la lleva
         // Qué hace cada preset y cada receta, sin abrir una foto (T055): la abre `m.abrirMuestras()`.
         Window("Muestras de presets y recetas", id: "muestras") { VentanaMuestras(m: m).tint(Tema.cedro) }
             .defaultSize(width: 1180, height: 780)
@@ -197,7 +195,7 @@ final class Delegado: NSObject, NSApplicationDelegate {
         // Y la cámara se despide: se queda esperando si no se le dice nada.
         MainActor.assumeIsolated {
             Delegado.modelo?.escaner?.scanner.close()
-            Delegado.modelo?.camara.ventana?.closeNow()
+            Delegado.modelo?.camara.enlace?.closeNow()
         }
         cerrarGPU()
     }
@@ -211,7 +209,6 @@ private struct AbreVentanas: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onChange(of: m.hojaEscaner) { _, v in if v { abrir(id: "escaner"); m.hojaEscaner = false } }
-            .onChange(of: m.hojaCamara) { _, v in if v { abrir(id: "camara"); m.hojaCamara = false } }
             .onChange(of: m.hojaMuestras) { _, v in if v { abrir(id: "muestras"); m.hojaMuestras = false } }
     }
 }
@@ -223,7 +220,7 @@ struct Ventana: View {
     var body: some View {
         NavigationSplitView {
             // Por carretes, como Studio y la tira (§7.1, E7): cada uno con sus fotogramas por número, y las sueltas al final.
-            List(selection: Binding(get: { m.seleccion }, set: { id in Task { await m.seleccionar(id) } })) {
+            List(selection: Binding(get: { m.seleccion }, set: { id in m.elegirEnLaBarra(id) })) {
                 ForEach(m.gruposBarra) { g in
                     Section {
                         ForEach(g.fotos) { f in
@@ -247,10 +244,13 @@ struct Ventana: View {
         } detail: {
             VStack(spacing: 0) {
                 switch m.espacio {
+                case .fujilink: PestanaCamara(m: m)
                 case .studio: Studio(m: m)
                 case .darkroom: Darkroom(m: m)
                 }
-                if m.mostrarTira && !m.fotos.isEmpty { Divider(); Tira(m: m) }
+                // En la de la cámara, sin la tira: abajo están la carpeta y los botones de copiar.
+                if m.mostrarTira && !m.fotos.isEmpty && m.espacio != .fujilink { Divider(); Tira(m: m) }
+                BarraCamara(m: m)
                 BarraLote(m: m)
                 BarraTecnico(m: m)
             }
@@ -260,7 +260,7 @@ struct Ventana: View {
                         ForEach(Modelo.Espacio.allCases) { Text($0.rawValue).tag($0) }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 220)
+                    .frame(width: 330)
                 }
                 ToolbarItemGroup {
                     if m.espacio == .darkroom {
@@ -272,7 +272,9 @@ struct Ventana: View {
                             .help("Antes y después, lado a lado (Y)").disabled(!m.hayFoto)
                         Toggle(isOn: $m.mostrarInspector) { Label("Inspector", systemImage: "sidebar.right") }
                     }
-                    Toggle(isOn: $m.mostrarTira) { Label("Tira", systemImage: "film") }.help("Mostrar la tira de fotogramas")
+                    if m.espacio != .fujilink {
+                        Toggle(isOn: $m.mostrarTira) { Label("Tira", systemImage: "film") }.help("Mostrar la tira de fotogramas")
+                    }
                 }
             }
         }
@@ -282,6 +284,7 @@ struct Ventana: View {
         .onChange(of: undo) { _, u in m.undoManager = u }
         .onChange(of: m.hojaDelante) { _, delante in if !delante { Modelo.ponerMenusAlDia() } }
         .onAppear { m.vigilarTeclas() }
+        .onDisappear { m.dejarLaCamara() }  // con la ventana cerrada nadie la mira
         .modifier(AbreVentanas(m: m))
         .sheet(isPresented: Binding(get: { m.hojaNumero != nil }, set: { if !$0 { m.hojaNumero = nil } })) { HojaNumero(m: m) }
         .sheet(isPresented: Binding(get: { m.hojaVersion != nil }, set: { if !$0 { m.hojaVersion = nil } })) { HojaVersion(m: m) }

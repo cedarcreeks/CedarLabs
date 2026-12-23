@@ -19,10 +19,8 @@ struct Studio: View {
                         .help("Qué hace cada preset y cada receta de Fujifilm, sobre fotos de muestra. También con ⌘⇧M.")
                     Button("Nuevo carrete…") { m.nuevoCarrete() }
                     Button("Escanear…") { m.abrirEscaner() }
-                    if !Modelo.sinCamara {
-                        Button("De la cámara…") { m.abrirCamara() }
-                            .help("Copia fotos de una Fujifilm X por la wifi de la cámara, con Fujilink. De la cámara sólo lee.")
-                    }
+                    Button("De la cámara…") { m.abrirCamara() }
+                        .help("Copia fotos de una Fujifilm X por la wifi de la cámara, con Fujilink. De la cámara sólo lee.")
                     Button("Importar…") { m.dialogoImportar() }.keyboardShortcut("o")
                 }
                 if m.fotos.isEmpty && m.carretes.isEmpty {

@@ -1,5 +1,5 @@
 {
-  "originHash" : "cf8245525c0c0beb3ed5ca86c2d3fe08d068ca8af1e5888c4ec5ff5b23078ff3",
+  "originHash" : "e1489ee895a5561572608a60a2bff41fa9385f49da5b0d5e83a89d2af253a473",
   "pins" : [
     {
       "identity" : "cedarscan",
@@ -15,8 +15,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/cedarcreeks/Fujilink.git",
       "state" : {
-        "branch" : "0b4cc4a",
-        "revision" : "0b4cc4afccf876b51ac65d4f5a715c21bc7471c6"
+        "revision" : "6182b00839c1b0f39cc06cd05515a311e7d996a0"
       }
     }
   ],

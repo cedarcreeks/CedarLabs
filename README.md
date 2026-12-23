@@ -20,9 +20,9 @@ slides, without ever touching the original.<br><sub>free and open source · beta
 
 - **Scan** with an Epson scanner, in the window of [CedarScan](https://github.com/cedarcreeks/CedarScan): positive preview,
   frames found for you, 48 bits, straight into the roll.
-- **Copy from a Fujifilm X camera** over the camera's own Wi-Fi, in the window of
-  [Fujilink](https://github.com/cedarcreeks/Fujilink): it only reads from the camera. **Not in the download
-  yet**: it stays switched off until it has been tried with a real camera, not only a simulated one.
+- **Copy from a Fujifilm X camera** over the camera's own Wi-Fi, in the tab of
+  [Fujilink](https://github.com/cedarcreeks/Fujilink): it only reads from the camera, and you can develop while the photos
+  arrive. Tried with one real camera, an X-T30 II.
 - **Organise** by rolls and frames, with several versions of a photo and settings copied across the roll.
 - **Convert** negatives by measuring the film base, once per frame or shared by the whole roll.
 - **Judge** a colour negative the way a lab technician would: what is off in the light, the colour or the contrast, what is
@@ -52,9 +52,9 @@ You need a Mac with **Apple Silicon** and **macOS 15** or later.
 
 ## How far along it is
 
-A beta by one person. It has been tried with a Perfection V100, 35 mm colour and black-and-white strips and one Mac. Slides
-have only been tried with test images, and other scanners not at all. If something fails,
-[open an issue](https://github.com/cedarcreeks/CedarLabs/issues) with the kind of film and what you saw.
+A beta by one person. It has been tried with a Perfection V100, 35 mm colour and black-and-white strips, a Fujifilm X-T30 II
+and one Mac. Slides have only been tried with test images, and other scanners and cameras not at all. If something fails,
+[open an issue](https://github.com/cedarcreeks/CedarLabs/issues) with the kind of film, or the camera, and what you saw.
 
 Next: comparable ways to invert a negative, one-click neutral and roll consistency.
 
@@ -86,8 +86,8 @@ Noritsu, Adobe or anyone else it names ([NOTICE](NOTICE.md)). Third-party code a
 diapositiva, sin tocar nunca el original. Gratis, de código abierto y en beta. La app está en español.
 
 - **Escanear** con un escáner Epson, con la ventana de [CedarScan](https://github.com/cedarcreeks/CedarScan), directo al carrete.
-- **Copiar de una Fujifilm X** por la wifi de la propia cámara, con la ventana de [Fujilink](https://github.com/cedarcreeks/Fujilink):
-  de la cámara sólo lee. **En la descarga todavía no está**: sigue apagado hasta probarlo con una cámara de verdad.
+- **Copiar de una Fujifilm X** por la wifi de la propia cámara, en la pestaña de [Fujilink](https://github.com/cedarcreeks/Fujilink):
+  de la cámara sólo lee, y se puede revelar mientras llegan las fotos. Probado con una cámara de verdad, una X-T30 II.
 - **Organizar** por carretes y fotogramas, con versiones de cada foto y ajustes copiados a todo el carrete.
 - **Convertir** el negativo midiendo la base de la película, por foto o para el carrete entero.
 - **Juzgar** un negativo color como un técnico de laboratorio: qué falla en la luz, el color o el contraste, qué se perdió en la
@@ -108,5 +108,5 @@ Abre TIFF, JPEG y PNG; RAW de cámara, todavía no.
 a la Papelera*), abre **Ajustes del Sistema → Privacidad y seguridad**, baja hasta *Se ha bloqueado «CedarLabs»* y pulsa **Abrir
 igualmente**. Para escanear hace falta además el [driver gratuito de Epson](https://github.com/cedarcreeks/CedarScan#instalación).
 
-**Cómo está**: probada con un Perfection V100, tiras de 35 mm en color y en blanco y negro, y un solo Mac. Las diapositivas,
+**Cómo está**: probada con un Perfection V100, tiras de 35 mm en color y en blanco y negro, una Fujifilm X-T30 II y un solo Mac. Las diapositivas,
 sólo con imágenes de prueba. Si algo falla, [abre una incidencia](https://github.com/cedarcreeks/CedarLabs/issues).

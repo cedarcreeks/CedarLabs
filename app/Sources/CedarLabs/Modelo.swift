@@ -20,7 +20,11 @@ import CedarScanUI
 
 @MainActor @Observable
 final class Modelo {
-    enum Espacio: String, CaseIterable, Identifiable { case studio = "Studio", darkroom = "Darkroom"; var id: String { rawValue } }
+    /// En el orden de las pestañas, que es el del trabajo: de la cámara, del escáner y a revelar.
+    enum Espacio: String, CaseIterable, Identifiable {
+        case fujilink = "Fujilink", studio = "Studio", darkroom = "Darkroom"
+        var id: String { rawValue }
+    }
     enum Zoom: Equatable { case ajustar, cien }
 
     var espacio: Espacio = .darkroom
@@ -32,9 +36,8 @@ final class Modelo {
     /// El escáner (B2, DT063): la ventana de CedarScan, creada la primera vez que se abre y viva mientras la app.
     var escaner: AppModel?
     var hojaEscaner = false
-    /// La cámara (T059, `ModeloCamara.swift`): la ventana de Fujilink, creada la primera vez que se abre.
+    /// La cámara (T059, `ModeloCamara.swift`): la conexión de Fujilink, creada la primera vez que se abre su pestaña.
     let camara = FotosDeLaCamara()
-    var hojaCamara = false
     /// La ventana de muestras (T055): qué enseña, y la petición de abrirla.
     let muestras = ModeloMuestras()
     var hojaMuestras = false
