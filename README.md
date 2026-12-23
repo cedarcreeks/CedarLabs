@@ -10,6 +10,10 @@ slides, without ever touching the original.<br><sub>free and open source · beta
   &nbsp;·&nbsp; <a href="#en-español">En español</a>
 </p>
 
+<p align="center">
+  <a href="https://github.com/cedarcreeks/CedarLabs/releases"><img src="https://img.shields.io/github/downloads/cedarcreeks/CedarLabs/total?label=downloads&color=555" alt="Downloads"></a>
+</p>
+
 ![The Darkroom: a photo, its histogram and the controls](docs/img/darkroom.jpg)
 
 ## What it does
