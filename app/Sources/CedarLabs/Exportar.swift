@@ -6,6 +6,8 @@ import SwiftUI
 /// carpeta o junto a cada original (un lote del motor, X5).
 struct HojaExportar: View {
     @Bindable var m: Modelo
+    /// «Derechos», desplegado: sale abierto si la receta trae alguno.
+    @Estado private var derechosALaVista: Bool? = nil
 
     var body: some View {
         if let h = m.hojaExportar {
@@ -20,9 +22,8 @@ struct HojaExportar: View {
                     }
                 }
                 Form { campos(h.campos) }.formStyle(.columns)
-                if h.campos.derechos != nil {
-                    Text("Con los derechos de la receta (autor, copyright, condiciones) en lugar de los del original.")
-                        .font(.caption).foregroundStyle(.secondary)
+                DisclosureGroup("Derechos", isExpanded: Binding(get: { derechosALaVista ?? h.campos.derechos.hay }, set: { derechosALaVista = $0 })) {
+                    Form { derechos(h.campos.derechos) }.formStyle(.columns).padding(.top, 4)
                 }
                 Divider()
                 TextField("Nombre de la receta propia", text: campo(\.nombre, ""))
@@ -52,6 +53,9 @@ struct HojaExportar: View {
                     Text("Omitir").tag(Conflicto.omitir)
                 }
                 .pickerStyle(.segmented)
+                if let n = m.notaDeApagadas(soloLaActiva: h.soloLaActiva, conApagadas: h.conApagadas) {
+                    Label(n, systemImage: "eye.slash").font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
                 Text("Nunca sobre un original de la biblioteca.")
                     .font(.caption).foregroundStyle(.secondary)
                 if let e = h.errorDeCampos ?? h.error {
@@ -90,6 +94,8 @@ struct HojaExportar: View {
             Picker("Bits", selection: campo(\.campos.bits, 16)) { Text("8").tag(8); Text("16").tag(16) }.pickerStyle(.segmented)
         }
         lista("Espacio de color", campo(\.campos.espacio, ""), CamposExportacion.espacios)
+        Toggle("Los blancos y negros, en gris", isOn: campo(\.campos.gris, false))
+            .help("Una foto sin color sale con un canal en vez de tres: se ve igual, y un TIFF de 16 bits pesa menos. Una virada o en color sale como siempre.")
         Toggle("Cambiar el tamaño", isOn: Binding(get: { c.tamano != nil }, set: {
             m.hojaExportar?.campos.tamano = $0 ? .init() : nil
             m.hojaExportar?.valorTexto = nil
@@ -131,6 +137,24 @@ struct HojaExportar: View {
             .help("Admite las mismas fichas que el nombre, y {date} y {hour} del momento de exportar.")
     }
 
+    /// Los derechos que van al fichero en lugar de los del original (T025). Vacío, el del original.
+    @ViewBuilder private func derechos(_ d: CamposExportacion.Derechos) -> some View {
+        derecho("Autor", \.autor, d.autor)
+        derecho("Copyright", \.copyright, d.copyright)
+        Picker("Estado", selection: Binding(get: { d.estado ?? "" }, set: { m.hojaExportar?.campos.derechos.estado = $0.isEmpty ? nil : $0 })) {
+            Text("El del original").tag("")
+            ForEach(CamposExportacion.estadosDerechos, id: \.0) { Text($0.1).tag($0.0) }
+        }
+        derecho("Condiciones de uso", \.condiciones, d.condiciones)
+        derecho("Enlace", \.enlace, d.enlace)
+    }
+
+    /// Un derecho: vacío, el del original. En blanco lo trae una receta que lo quita del fichero, y se dice.
+    private func derecho(_ titulo: String, _ k: WritableKeyPath<CamposExportacion.Derechos, String?>, _ valor: String?) -> some View {
+        TextField(titulo, text: Binding(get: { valor ?? "" }, set: { m.hojaExportar?.campos.derechos[keyPath: k] = $0.isEmpty ? nil : $0 }),
+                  prompt: Text(valor == nil ? "el del original" : "sin él: la receta lo quita"))
+    }
+
     /// Un número como se escribe en la hoja: sin decimales si no los tiene, y con coma.
     private func numero(_ v: Double) -> String {
         v == v.rounded() ? String(Int(v)) : String(v).replacingOccurrences(of: ".", with: ",")
@@ -155,7 +179,7 @@ struct BarraLote: View {
         if let l = m.lote {
             HStack(spacing: 10) {
                 ProgressView(value: Double(m.loteHechas), total: Double(max(l.total, 1))).frame(maxWidth: 240)
-                Text("Exportando \(m.loteHechas) de \(l.total) " + (l.carpeta.map { "a «\($0.lastPathComponent)»" } ?? "junto a cada original")).font(.callout).monospacedDigit()
+                Text(l.texto(hechas: m.loteHechas)).font(.callout).monospacedDigit()
                 Spacer()
                 Button("Cancelar la exportación") { m.cancelarLote() }
             }

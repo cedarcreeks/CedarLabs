@@ -15,6 +15,10 @@ extension Modelo {
     /// El documento con un control del inspector cambiado: por la frontera del recorte si es de la geometría, y si no, por
     /// `edit_set`.
     func fijando(_ r: DocumentoRevelado, _ c: ControlInspector, _ valor: Double) throws -> DocumentoRevelado {
+        if esDeMascara(c.id) {
+            guard let i = info, let x = mascaraElegida else { throw CedarError(codigo: 5, mensaje: "Sin máscara elegida") }
+            return try r.fijandoEnMascara(c.id, valor, mascara: x, ancho: i.width, alto: i.height)
+        }
         guard controlesPorElRecorte.contains(c.id) else { return try r.fijando(c.id, valor) }
         guard let i = info else { throw CedarError(codigo: 5, mensaje: "Sin foto: la geometría necesita su tamaño") }
         return try r.recortando("develop.set", try Modelo.json(["control": c.id, "value": valor]), ancho: i.width, alto: i.height)
@@ -40,6 +44,32 @@ extension Modelo {
             return (d, a == nil ? "No hay horizonte ni verticales con que nivelar" : nil, a != nil)
         } alAcabar: { [weak self] aviso in
             self?.avisoRecorte = aviso
+        }
+    }
+
+    /// Si se puede buscar el fotograma: es de un escaneo de un negativo.
+    var puedeRecortarAlFotograma: Bool {
+        esRevelado && (materialRevelado == "negative_colour" || materialRevelado == "negative_bw") && !analizandoGeometria
+    }
+
+    /// Recorta al fotograma el escaneo de un negativo con margen (T097), en un paso de deshacer. Si no lo ve con seguridad, no toca nada y
+    /// dice por qué. Foto a foto, mirando cómo queda: su examen no llegó a lo pedido.
+    /// El porqué sale en «Recortar»; `desdeElMenu`, también en un aviso, que esa sección puede no estar a la vista.
+    func recortarAlFotograma(desdeElMenu: Bool = false) {
+        guard puedeRecortarAlFotograma else { return }
+        let antes = revelado
+        analizar(nombre: "Recortar al fotograma") { s, r in
+            let (d, motivo) = try s.recortarAlFotograma(r)
+            let dicho = switch motivo {
+            case nil: d == antes ? "Ya está recortada al fotograma" : nil as String?
+            case .sinBase: "No se ve película sin exponer alrededor de la foto: se queda como estaba"
+            case .sinBorde: "No hay borde que quitar"
+            case .noCuadra: "No se ve con seguridad dónde acaba el fotograma de 35 mm: se queda como estaba"
+            }
+            return (d, dicho, motivo == nil && d != antes)
+        } alAcabar: { [weak self] dicho in
+            self?.avisoRecorte = dicho
+            if let dicho, desdeElMenu { self?.aviso = dicho }
         }
     }
 
@@ -76,7 +106,7 @@ extension Modelo {
                 guard seleccion == id, documento == anterior else { return }
                 if confirmarlo { confirmar(.proceso2(d), desde: anterior, nombre: nombre) }
                 alAcabar(mensaje)
-            } catch { alAcabar("\(nombre): \(Modelo.mensaje(error))") }
+            } catch { alAcabar("\(nombre): \(error)") }
         }
     }
 }

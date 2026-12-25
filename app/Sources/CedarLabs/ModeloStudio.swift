@@ -99,7 +99,7 @@ extension Modelo {
             recargarBiblioteca()
             return c
         } catch {
-            hojaCarrete?.error = "\(error)"
+            hojaCarrete?.error = frase(error)
             return nil
         }
     }
@@ -124,7 +124,7 @@ struct BorradorNumero: Equatable {
 /// Fotogramas y selección (E2).
 extension Modelo {
     /// El orden de Studio: cada carrete (como los da la biblioteca) con sus fotos por número, y después las sueltas.
-    var ordenStudio: [Foto] { carretes.flatMap { fotos(deCarrete: $0.id) } + fotos(deCarrete: nil) }
+    var ordenStudio: [Foto] { Eleccion.orden(fotos, carretes: carretes.map(\.id)) }
 
     /// Las elegidas en el orden de Studio; si no hay, la activa.
     var fotosElegidas: [Foto] {
@@ -135,7 +135,7 @@ extension Modelo {
     /// Un clic en una miniatura de Studio. Solo: esa foto pasa a ser la activa y la única elegida. Con ⌘: se añade a las
     /// elegidas (y pasa a ser la activa) o se quita de ellas. Con ⇧: se eligen las de Studio desde la activa hasta ella.
     func pulsar(_ id: Foto.ID, _ mods: NSEvent.ModifierFlags) async {
-        let orden = ordenStudio.map(\.id)
+        let orden = ordenVisible.map(\.id)
         if mods.contains(.shift), let a = seleccion, let i = orden.firstIndex(of: a), let j = orden.firstIndex(of: id) {
             elegidas = Set(orden[min(i, j)...max(i, j)])
             return
@@ -189,33 +189,38 @@ extension Modelo {
             _ = try b.colocar(foto: h.foto, carrete: h.carrete, numero: n)
             hojaNumero = nil
             recargarBiblioteca()
-        } catch { hojaNumero?.error = "\(error)" }
+        } catch { hojaNumero?.error = frase(error) }
     }
 }
 
 /// El destino del deshacer de la biblioteca (DT034).
 final class DeshacerBiblioteca: NSObject {}
 
-/// Lo que cambió una sincronización en una foto: la versión que tocó, y su documento antes y después.
+/// Lo que cambió una sincronización en una foto: la versión que tocó, su documento antes y después, y si la separó de su carrete.
 struct CambioSincronizado: Equatable {
     let foto: Int64
     let version: Int64?
     let antes: Documento
     let despues: Documento
+    let separada: Bool
 }
 
 /// Lo que hizo una sincronización: las que cambiaron, y las que no y por qué.
 struct InformeSincronizacion: Equatable {
     var cambiadas: [Int64] = []
     var sinConversion: [String] = []
+    /// Qué no viajó a ésas (T095): la conversión del negativo, o sólo la medida del escaneo.
+    var delNegativo = GrupoAjustes.delNegativo([])
     var de01: [String] = []
     var fallos: [String] = []
     var saltadas: [String] = []
+    /// Seguían la interpretación de su carrete y ahora tienen la suya; al deshacer, las que no han podido volver a seguirla.
+    var excepciones: [String] = []
 }
 
 /// Sincronizar ajustes (E3): los grupos elegidos de la foto activa, pegados a la vez en las demás elegidas.
 extension Modelo {
-    var puedeSincronizar: Bool { revelado != nil && fotosElegidas.count > 1 }
+    var puedeSincronizar: Bool { hayFoto && esRevelado && fotosElegidas.count > 1 }
 
     /// Abre la hoja de grupos de D3 en modo «Sincronizar».
     func pedirSincronizar() {
@@ -235,9 +240,9 @@ extension Modelo {
     /// D3), y lo guarda en su versión actual. Un solo paso de deshacer para todas, que no se pierde al cambiar de foto.
     func sincronizar() {
         cerrarHojaGrupos()
-        guard case let .proceso2(origen) = documento, let b = biblioteca, let activa = seleccion else { return }
+        guard hayFoto, case let .proceso2(origen) = documento, let b = biblioteca, let activa = seleccion else { return }
         let grupos = Modelo.grupos.map(\.id).filter { gruposElegidos.contains($0) }
-        var informe = InformeSincronizacion(), cambios: [CambioSincronizado] = []
+        var informe = InformeSincronizacion(delNegativo: GrupoAjustes.delNegativo(grupos)), cambios: [CambioSincronizado] = []
         for f in fotosElegidas where f.id != activa {
             do {
                 let antes = try documentoDe(f.id)
@@ -249,10 +254,7 @@ extension Modelo {
                 if r.conversionSinPegar { informe.sinConversion.append(f.nombre) }
                 let despues = Documento.proceso2(r.documento)
                 guard despues != antes else { continue }
-                try b.guardar(despues, foto: f.id)
-                let version = try b.versiones(foto: f.id).first(where: \.current)?.id
-                cambios.append(CambioSincronizado(foto: f.id, version: version, antes: antes, despues: despues))
-                informe.cambiadas.append(f.id)
+                cambios.append(try guardarEnVarias(f, antes, despues, &informe, en: b, paso: "Sincronizar ajustes"))
             } catch { informe.fallos.append("\(f.nombre): \(error)") }
         }
         recargarBiblioteca()
@@ -261,6 +263,16 @@ extension Modelo {
         if !cambios.isEmpty { registrarSincronizacion(cambios, haciaAtras: true, nombre: nombre) }
         ultimaSincronizacion = informe
         avisarSincronizacion(informe, "sincronizó")
+    }
+
+    /// Lo guarda en una de varias fotos (sincronizar, una receta) y lo apunta en el informe.
+    func guardarEnVarias(_ f: Foto, _ antes: Documento, _ despues: Documento, _ informe: inout InformeSincronizacion,
+                         en b: BibliotecaMotor, paso: String) throws -> CambioSincronizado {
+        let separada = try b.guardarAparte(despues, en: f, paso: paso)
+        if separada { informe.excepciones.append(f.nombre) }
+        informe.cambiadas.append(f.id)
+        return CambioSincronizado(foto: f.id, version: try b.versiones(foto: f.id).first(where: \.current)?.id, antes: antes, despues: despues,
+                                  separada: separada)
     }
 
     /// Registra en el `UndoManager` cómo deshacer (o rehacer) una sincronización. Su destino no es el modelo, cuyos pasos
@@ -275,25 +287,34 @@ extension Modelo {
     /// Deshace (o rehace) una sincronización foto a foto, sólo donde la foto sigue en la misma versión y con el documento
     /// que dejó: lo que se editó después no se pisa, se salta y se dice.
     private func aplicarSincronizacion(_ cambios: [CambioSincronizado], haciaAtras: Bool, nombre: String) {
+        resumenDeVarias = nil
         var informe = InformeSincronizacion()
         for c in cambios {
             let (esperado, nuevo) = haciaAtras ? (c.despues, c.antes) : (c.antes, c.despues)
             let foto = fotos.first { $0.id == c.foto }
-            guard let b = biblioteca, (try? b.versiones(foto: c.foto).first(where: \.current)?.id) == c.version,
+            guard let b = biblioteca, let foto, (try? b.versiones(foto: c.foto).first(where: \.current)?.id) == c.version,
                   (try? documentoDe(c.foto)) == esperado else {
                 informe.saltadas.append(foto?.nombre ?? "la foto \(c.foto)")
                 continue
             }
             do {
-                try b.guardar(nuevo, foto: c.foto)
+                try b.guardarAparte(nuevo, en: foto, paso: nombre)
+                if haciaAtras, c.separada, try !b.volverAlCarrete(foto) { informe.excepciones.append(foto.nombre) }
                 informe.cambiadas.append(c.foto)
-                if c.foto == seleccion { releerDocumento() }
-            } catch { informe.fallos.append("\(foto?.nombre ?? "\(c.foto)"): \(error)") }
+                if c.foto == seleccion {
+                    releerVersiones()
+                    releerDocumento()
+                }
+            } catch { informe.fallos.append("\(foto.nombre): \(error)") }
         }
         registrarSincronizacion(cambios, haciaAtras: !haciaAtras, nombre: nombre)
         recargarBiblioteca()
         rehacerMiniaturas(informe.cambiadas)
         ultimaSincronizacion = informe
+        if haciaAtras, !informe.excepciones.isEmpty {
+            aviso = Self.carreteCambiado(informe.excepciones)
+            informe.excepciones = []
+        }
         avisarSincronizacion(informe, haciaAtras ? "deshizo" : "rehízo", nombre)
     }
 
@@ -301,27 +322,28 @@ extension Modelo {
     func avisarSincronizacion(_ i: InformeSincronizacion, _ verbo: String, _ nombre: String = "Sincronizar ajustes") {
         var partes: [String] = []
         if !i.sinConversion.isEmpty {
-            partes.append("La conversión del negativo no se pegó en \(i.sinConversion.joined(separator: ", ")): sólo entre fotos del mismo material.")
+            partes.append("\(i.delNegativo) no se pegó en \(i.sinConversion.joined(separator: ", ")): sólo entre fotos del mismo material.")
         }
         if !i.de01.isEmpty { partes.append("No se \(verbo) en \(i.de01.joined(separator: ", ")): su versión es de 0.1.") }
         if !i.saltadas.isEmpty {
             partes.append("No se \(verbo) en \(i.saltadas.joined(separator: ", ")): cambió después de «\(nombre)», y no se pisa.")
+        }
+        if !i.excepciones.isEmpty {
+            partes.append("Seguían la interpretación de su carrete y ahora tienen la suya: \(i.excepciones.joined(separator: ", ")).")
         }
         if !i.fallos.isEmpty { partes.append("Fallos: \(i.fallos.joined(separator: "; ")).") }
         if !partes.isEmpty { aviso = partes.joined(separator: " ") }
     }
 
     /// Las miniaturas de esas fotos se vuelven a revelar con su documento guardado (E6 las comprueba).
+    /// La de antes se queda hasta que llega la nueva.
     func rehacerMiniaturas(_ ids: [Int64]) {
-        for id in ids { miniaturas[id] = nil }
-        cargarMiniaturas()
+        let ids = Set(ids)
+        for f in fotos where ids.contains(f.id) { cargarMiniatura(f) }
     }
 
-    /// ⌘A fuera de un campo de texto: todas las fotos elegidas (la activa no cambia).
-    func elegirTodas() {
-        elegidas = Set(fotos.map(\.id))
-        if let s = seleccion { elegidas.insert(s) }
-    }
+    /// ⌘A fuera de un campo de texto: todas las que se ven, elegidas (la activa no cambia).
+    func elegirTodas() { elegidas = Set(ordenVisible.map(\.id)) }
 }
 
 /// Un grupo de la barra lateral: un carrete con sus fotogramas por número, o las sueltas (E7, §7.1).
@@ -336,25 +358,25 @@ extension Modelo {
     /// En el orden de Studio y de la tira: cada carrete (también vacío, como en Studio) y las sueltas al final. Sin carretes,
     /// un solo grupo, «Biblioteca».
     var gruposBarra: [GrupoBarra] {
-        guard !carretes.isEmpty else { return [GrupoBarra(id: nil, titulo: "Biblioteca", fotos: fotos)] }
-        var g = carretes.map { GrupoBarra(id: $0.id, titulo: $0.name, fotos: fotos(deCarrete: $0.id)) }
-        let sueltas = fotos(deCarrete: nil)
+        guard !carretes.isEmpty else { return [GrupoBarra(id: nil, titulo: "Biblioteca", fotos: visibles(deCarrete: nil))] }
+        var g = carretes.map { GrupoBarra(id: $0.id, titulo: $0.name, fotos: visibles(deCarrete: $0.id)) }
+        let sueltas = visibles(deCarrete: nil)
         if !sueltas.isEmpty { g.append(GrupoBarra(id: nil, titulo: "Sueltas", fotos: sueltas)) }
         return g
     }
 
-    /// «Elegir las del carrete»: todas las fotos del carrete de la activa, que sigue activa; así «Sincronizar ajustes…»
+    /// «Elegir las del carrete»: las fotos que se ven del carrete de la activa, que sigue activa; así «Sincronizar ajustes…»
     /// llega al carrete entero (§7.2).
     func elegirLasDelCarrete() {
-        guard let c = carreteDeLaActiva, let s = seleccion else { return }
-        elegidas = Set(fotos(deCarrete: c.id).map(\.id)).union([s])
+        guard let c = carreteDeLaActiva else { return }
+        elegidas = Set(visibles(deCarrete: c.id).map(\.id))
     }
 
     /// Lo mismo desde el «⋯» de un carrete en Studio: si la activa no es de ese carrete, pasa a serlo su primer fotograma.
     func elegirFotos(deCarrete c: Int64) async {
-        let suyas = fotos(deCarrete: c)
+        let suyas = visibles(deCarrete: c)
         guard let primera = suyas.first else { return }
-        if fotoSeleccionada?.roll_id != c { await seleccionar(primera.id) }
+        if fotoSeleccionada?.roll_id != c || !suyas.contains(where: { $0.id == seleccion }) { await seleccionar(primera.id) }
         elegirLasDelCarrete()
     }
 }
@@ -366,7 +388,7 @@ extension Modelo {
     var versionActual: VersionFoto? { versiones.first(where: \.current) }
     var carreteComparte: Bool { carreteDeLaActiva.map { compartidas[$0.id] != nil } ?? false }
     var activaSigueCarrete: Bool { versionActual?.follows_roll ?? false }
-    var puedeCompartir: Bool { carreteDeLaActiva != nil && revelado != nil && versionActual != nil }
+    var puedeCompartir: Bool { hayFoto && carreteDeLaActiva != nil && esRevelado && versionActual != nil }
 
     /// El carrete pasa a compartir la interpretación de la foto activa, que la sigue; las demás que la seguían la toman.
     func compartirConCarrete() {

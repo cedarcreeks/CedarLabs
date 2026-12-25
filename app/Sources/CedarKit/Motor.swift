@@ -129,11 +129,11 @@ public struct CarreteDeFoto: Equatable, Sendable {
 /// la receta lo dice, junto a su original (`carpeta` puede ser `nil`), con el nombre y la subcarpeta de la receta. Un
 /// fallo de una foto va en su informe y el lote sigue; cancelar no escribe ninguna más. `proteger`: originales sobre los
 /// que nunca escribir además de los del lote (los de la biblioteca). `carriles`: `nil`, el límite de Lightcraft.
-/// `carretes`: el de cada foto, en su orden (vacío, ninguna en un carrete). `hora`: la del lote para `{date}` y `{hour}`
+/// `carretes`: el de cada foto, en su orden (vacío, ninguna en un carrete). `datos`: lo escrito a mano de cada una (T018). `hora`: la del lote para `{date}` y `{hour}`
 /// en la subcarpeta (ISO 8601, hora local); `nil`, la del reloj.
 public func exportarLote(_ fotos: [(original: String, documento: any DocumentoMotor)], a carpeta: String?,
                          receta: RecetaExportacion, conflicto: Conflicto = .numerar, proteger: [String] = [],
-                         carriles: Int? = nil, carretes: [CarreteDeFoto?] = [], hora: String? = nil,
+                         carriles: Int? = nil, carretes: [CarreteDeFoto?] = [], datos: [DatosFoto] = [], hora: String? = nil,
                          cancelacion: Cancelacion? = nil, progreso: Progreso? = nil) throws -> InformeLote {
     let items: [[String: Any]] = try fotos.enumerated().map { i, f in
         var it: [String: Any] = ["source": f.original,
@@ -142,6 +142,9 @@ public func exportarLote(_ fotos: [(original: String, documento: any DocumentoMo
             var film: [String: Any] = ["roll": c.carrete, "emulsion": c.emulsion]
             if let n = c.fotograma { film["frame"] = n }
             it["film"] = film
+        }
+        if datos.indices.contains(i), datos[i] != DatosFoto() {
+            it["info"] = try JSONSerialization.jsonObject(with: Data(datos[i].json().utf8))
         }
         return it
     }
@@ -219,6 +222,35 @@ public final class SesionMotor: @unchecked Sendable {
         return try imagen(de: b, paraPantalla: paraPantalla)
     }
 
+    /// La vista de 8 bits con una máscara pintada encima (T069, M3), con la cobertura que usa el revelado. Bloquea el hilo
+    /// que llama, como `revelar`.
+    public func revelarConMascara(_ doc: DocumentoRevelado, mascara: Int64, color: ColorMascara, ladoMayor: Int, cancelacion: Cancelacion? = nil,
+                                  paraPantalla: Bool = false) throws -> CGImage {
+        var b = CedarImageBuffer()
+        let json = doc.json()
+        try llamar { cedar_session_render_mask(puntero, json, UInt32(clamping: mascara), UInt32(color.rawValue), UInt32(ladoMayor), cancelacion?.puntero, &b, $0) }
+        return try imagen(de: b, paraPantalla: paraPantalla)
+    }
+
+    /// La vista de 8 bits que ayuda a mover un control (T088): lo que se quema o se pierde, o lo que mira el enfoque. Bloquea el hilo
+    /// que llama, como `revelar`.
+    public func revelarControl(_ doc: DocumentoRevelado, control: String, ladoMayor: Int, cancelacion: Cancelacion? = nil,
+                               paraPantalla: Bool = false) throws -> CGImage {
+        var b = CedarImageBuffer()
+        let json = doc.json()
+        try llamar { cedar_session_render_control(puntero, json, control, UInt32(ladoMayor), cancelacion?.puntero, &b, $0) }
+        return try imagen(de: b, paraPantalla: paraPantalla)
+    }
+
+    /// Las motas en blanco sobre negro (T088); `sensibilidad`, de 0 a 100.
+    public func revelarMotas(_ doc: DocumentoRevelado, sensibilidad: Int, ladoMayor: Int, cancelacion: Cancelacion? = nil,
+                             paraPantalla: Bool = false) throws -> CGImage {
+        var b = CedarImageBuffer()
+        let json = doc.json()
+        try llamar { cedar_session_render_spots(puntero, json, UInt32(clamping: sensibilidad), UInt32(ladoMayor), cancelacion?.puntero, &b, $0) }
+        return try imagen(de: b, paraPantalla: paraPantalla)
+    }
+
     /// T038: calcula ya (en el pool de fondo del motor, y vuelve al acabar) los modelos de ruido que necesitará el primer
     /// borrador de un arrastre del ruido de color a `ladoMayor` px; `true` si calculó algo. `sinRecorte`, el de la vista de la
     /// herramienta de recorte abierta.
@@ -244,6 +276,20 @@ public final class SesionMotor: @unchecked Sendable {
         var j: UnsafeMutablePointer<CChar>? = nil
         try llamar { cedar_session_pick_negative_base(puntero, doc.json(), x, y, &j, $0) }
         return DocumentoRevelado(normalizado: tomar(j) ?? "")
+    }
+
+    /// El cuentagotas de los rangos (T069, M5): el documento con el color de un punto de la vista (0–1) en un rango, y la máscara
+    /// elegida después. En cuál: el de `parte` de la elegida; con `op`, uno nuevo que se junta con ella; si no, una máscara nueva que
+    /// se llama `nombre`. `suma` (⇧) lo añade a lo que hay.
+    public func elegirRango(_ doc: DocumentoRevelado, en p: CGPoint, clase: String, parte: Int?, op: String?, nombre: String, suma: Bool,
+                            elegida: Int64?) throws -> (documento: DocumentoRevelado, elegida: Int64?) {
+        var q: [String: Any] = ["clase": clase, "suma": suma]
+        if let parte { q["parte"] = parte } else if let op { q["op"] = op } else { q["name"] = nombre }
+        let texto = String(decoding: try JSONSerialization.data(withJSONObject: q), as: UTF8.self)
+        var j: UnsafeMutablePointer<CChar>? = nil
+        var id: Int64 = -1
+        try llamar { cedar_session_pick_range(puntero, doc.json(), elegida ?? -1, p.x, p.y, texto, &j, &id, $0) }
+        return (DocumentoRevelado(normalizado: tomar(j) ?? ""), id < 0 ? nil : id)
     }
 
     /// El cuentagotas del punto gris (B1): como `elegirBase`, y el color leído es lo que debe salir gris. Sólo en un
@@ -329,6 +375,20 @@ public final class SesionMotor: @unchecked Sendable {
         return (doc, o["angle"] as? Double)
     }
 
+    /// Por qué no se recorta al fotograma (T097).
+    public enum SinFotograma: String, Sendable {
+        case sinBase = "sin_base", sinBorde = "sin_borde", noCuadra = "no_cuadra"
+    }
+
+    /// «Recortar al fotograma» (T097): busca el fotograma de 35 mm en el escaneo de un negativo con margen y devuelve el documento con el
+    /// recorte y el giro que lo dejan solo, y el negativo vuelto a medir dentro. Si no se ve con seguridad, por qué, y el documento igual.
+    public func recortarAlFotograma(_ doc: DocumentoRevelado) throws -> (documento: DocumentoRevelado, motivo: SinFotograma?) {
+        var j: UnsafeMutablePointer<CChar>? = nil
+        try llamar { cedar_session_crop_to_frame(puntero, doc.json(), &j, $0) }
+        let (d, o) = try Self.conDocumento(tomar(j))
+        return (d, (o["reason"] as? String).flatMap(SinFotograma.init))
+    }
+
     /// La perspectiva automática (`geometry.upright`, I13.5, G4): analiza la foto y guarda la corrección del modo (`off`,
     /// `auto`, `level`, `vertical`, `full`); si no puede hacerla entera, la `nota` dice por qué y qué hizo en su lugar.
     public func perspectiva(_ doc: DocumentoRevelado, modo: String) throws -> (documento: DocumentoRevelado, nota: String?) {
@@ -363,7 +423,7 @@ public final class SesionMotor: @unchecked Sendable {
 
     /// Crea el `CGImage` sobre los píxeles del motor, sin copiarlos: el proveedor de datos los libera en el motor cuando
     /// CoreGraphics suelta la imagen.
-    private func imagen(de b: CedarImageBuffer, paraPantalla: Bool = false) throws -> CGImage {
+    func imagen(de b: CedarImageBuffer, paraPantalla: Bool = false) throws -> CGImage {
         ContadorBuferes.sumar()
         let liberar: CGDataProviderReleaseDataCallback = { info, _, _ in
             cedar_buffer_free(info)

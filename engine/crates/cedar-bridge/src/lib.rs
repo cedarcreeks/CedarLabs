@@ -23,14 +23,17 @@ use cedar_develop::lote::{Batch, BatchExtras, BatchItem, Conflict, Film, export_
 use cedar_develop::receta::ExportSettings;
 use cedar_develop::salida::ExportOptions;
 use cedar_develop::{
-    ASPECTOS, BALANCES, Develop, Document, Material, Session, StandardSpace, TONOS, colour_preset_name, colour_presets,
-    copiar, guias, lightroom, presets, recetas_camara, recorte,
+    ASPECTOS, BALANCES, Develop, Document, Material, Session, StandardSpace, TONOS, apagadas, automatico, color_punto,
+    colour_preset_name, colour_presets, copiar, curva, guias, lightroom, lineas, manos, mascaras, presets, rangos,
+    recetas_camara, recorte, varias,
 };
 use cedar_engine::codec::ExportFormat;
 use cedar_engine::edit::EditDocument;
 use cedar_engine::pipeline::RenderRequest;
 use cedar_engine::tone::{RenderBuffer, RenderData};
 use cedar_library::Library;
+
+mod leidos;
 
 /// Éxito.
 pub const CEDAR_OK: i32 = 0;
@@ -54,6 +57,8 @@ pub const CEDAR_ERR_ENCODE: i32 = 8;
 pub const CEDAR_ERR_LIBRARY: i32 = 9;
 /// Argumento no válido en la llamada (puntero nulo, texto que no es UTF-8, valor fuera de rango).
 pub const CEDAR_ERR_INVALID_ARGUMENT: i32 = 10;
+/// La biblioteca está dañada, o no es una biblioteca: no se ha tocado, y puede haber copias (`cedar_library_file_request`).
+pub const CEDAR_ERR_LIBRARY_DAMAGED: i32 = 11;
 /// Error interno (incluido un pánico atrapado).
 pub const CEDAR_ERR_INTERNAL: i32 = 99;
 
@@ -185,12 +190,22 @@ fn put_string(dst: &mut *mut c_char, s: String) {
     *dst = to_c(s);
 }
 
+static LEIDOS: leidos::Leidos = leidos::Leidos::new();
+
+/// Cuántas veces se ha leído un documento entero en este proceso, y soltar los que se guardan: para los tests.
+pub fn documentos_leidos() -> u64 {
+    LEIDOS.leidas()
+}
+pub fn olvidar_documentos() {
+    LEIDOS.olvidar();
+}
+
 /// El documento de edición, de cualquier esquema (`NULL` = el neutro del proceso 1, el de 0.1).
-unsafe fn edit_doc(p: *const c_char) -> Result<Document, Fail> {
+unsafe fn edit_doc(p: *const c_char) -> Result<Arc<Document>, Fail> {
     if p.is_null() {
-        return Ok(Document::V1(EditDocument::default()));
+        return Ok(Arc::new(Document::V1(EditDocument::default())));
     }
-    Ok(Document::from_json(unsafe { arg_str(p, "edit_json") }?)?)
+    Ok(LEIDOS.documento(unsafe { arg_str(p, "edit_json") }?)?)
 }
 
 fn cancel_flag(c: *const CedarCancel) -> &'static AtomicBool {
@@ -247,7 +262,7 @@ pub unsafe extern "C" fn cedar_edit_normalize(
     err: *mut *mut c_char,
 ) -> i32 {
     call(err, || {
-        let doc = Document::from_json(unsafe { arg_str(edit_json, "edit_json") }?)?;
+        let doc = LEIDOS.documento(unsafe { arg_str(edit_json, "edit_json") }?)?;
         put_string(unsafe { out(out_json, "out_json") }?, doc.to_json());
         Ok(())
     })
@@ -284,9 +299,23 @@ pub unsafe extern "C" fn cedar_color_spaces_json(out_json: *mut *mut c_char, err
     })
 }
 
-fn develop_doc(edit_json: *const c_char) -> Result<Develop, Fail> {
-    match Document::from_json(unsafe { arg_str(edit_json, "edit_json") }?)? {
-        Document::V2(d) => Ok(*d),
+/// Un documento de 0.2 ya leído, que se comparte: quien lo cambia se hace una copia.
+struct Revelado(Arc<Document>);
+
+impl std::ops::Deref for Revelado {
+    type Target = Develop;
+    fn deref(&self) -> &Develop {
+        match &*self.0 {
+            Document::V2(d) => d,
+            Document::V1(_) => unreachable!("`develop_doc` sólo da los de 0.2"),
+        }
+    }
+}
+
+fn develop_doc(edit_json: *const c_char) -> Result<Revelado, Fail> {
+    let d = LEIDOS.documento(unsafe { arg_str(edit_json, "edit_json") }?)?;
+    match &*d {
+        Document::V2(_) => Ok(Revelado(d)),
         Document::V1(_) => Err(Fail::Engine(cedar_engine::Error::InvalidEdit(
             "un documento del proceso 1 (esquema 1) no tiene controles de revelado".into(),
         ))),
@@ -304,7 +333,7 @@ pub unsafe extern "C" fn cedar_edit_set(
     err: *mut *mut c_char,
 ) -> i32 {
     call(err, || {
-        let mut d = develop_doc(edit_json)?;
+        let mut d = develop_doc(edit_json)?.clone();
         d.set(unsafe { arg_str(control_id, "control_id") }?, value)?;
         put_string(unsafe { out(out_json, "out_json") }?, Document::from(d).to_json());
         Ok(())
@@ -441,6 +470,21 @@ pub unsafe extern "C" fn cedar_develop_with_neutral_develop(
     })
 }
 
+/// El documento con el proceso de revelado de las fotos nuevas (T094): los controles se quedan donde están y la foto puede cambiar. Uno
+/// que ya lo tiene sale igual.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_with_current_process(
+    edit_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?.with_current_process();
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(d).to_json());
+        Ok(())
+    })
+}
+
 /// El documento con otro perfil (`lc.vivid`…, la lista de `cedar_develop_inspector_json`), con la misma intensidad. Uno
 /// que no está en la lista da `CEDAR_ERR_INVALID_EDIT` (I13.2).
 #[unsafe(no_mangle)]
@@ -557,6 +601,175 @@ pub unsafe extern "C" fn cedar_develop_crop(
     })
 }
 
+/// `edit_json` (de 0.2) con una sección del inspector apagada, encendida o por defecto (T083, DT115): `command` es `section.off`,
+/// `section.on` o `section.reset` (que también la enciende), y `section`, su id de `cedar_develop_inspector_json`. Apagada, conserva
+/// sus valores y no cuenta. `width` y `height`, los del original sin orientar. Una sección que no se apaga, o que no está con ese
+/// material, `CEDAR_ERR_INVALID_EDIT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_section(
+    edit_json: *const c_char,
+    width: u32,
+    height: u32,
+    command: *const c_char,
+    section: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        let (orden, id) = (unsafe { arg_str(command, "command") }?, unsafe { arg_str(section, "section") }?);
+        let r = apagadas::aplicar(&d, width, height, orden, id)?;
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(r).to_json());
+        Ok(())
+    })
+}
+
+/// Las secciones de `edit_json` (de 0.2) que se pueden apagar, en JSON (T083): `{"luz": {"tocada": b, "apagada": b}, …}`. `tocada`:
+/// lleva algo distinto de lo de por defecto, esté apagada o no.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_sections_json(
+    edit_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        put_string(unsafe { out(out_json, "out_json") }?, apagadas::vista_json(&d));
+        Ok(())
+    })
+}
+
+/// Los controles que se suman a varias fotos, en JSON (T085): `[{"id", "nombre", "paso", "grande"}, …]`, con los pasos en la escala
+/// que enseña el inspector.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_addable_json(out_json: *mut *mut c_char, err: *mut *mut c_char) -> i32 {
+    call(err, || {
+        put_string(unsafe { out(out_json, "out_json") }?, varias::sumables_json());
+        Ok(())
+    })
+}
+
+/// `edit_json` (de 0.2) con `amount` sumado a un control de `cedar_develop_addable_json`, desde lo que se ve y en la escala del
+/// inspector (T085, DT116). Si no cabe entero en su rango, se queda en el límite y `out_clamped` lo dice. Un control que no se suma,
+/// o que no se enseña con ese material, `CEDAR_ERR_INVALID_EDIT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_add(
+    edit_json: *const c_char,
+    control_id: *const c_char,
+    amount: f64,
+    out_json: *mut *mut c_char,
+    out_clamped: *mut bool,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let r = varias::sumar(&*develop_doc(edit_json)?, unsafe { arg_str(control_id, "control_id") }?, amount)?;
+        *unsafe { out(out_clamped, "out_clamped") }? = r.tope;
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(r.develop).to_json());
+        Ok(())
+    })
+}
+
+/// `edit_json` (de 0.2) con la exposición que iguala su luz total a la de `ref_json` (T085): la de la toma (`light` y `ref_light`,
+/// el `luz` de `cedar_shot_json`) más su deslizador. `out_clamped`, como en `cedar_develop_add`. Con un negativo, o sin los datos,
+/// `CEDAR_ERR_INVALID_EDIT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_match_exposure(
+    edit_json: *const c_char,
+    light: f64,
+    ref_json: *const c_char,
+    ref_light: f64,
+    out_json: *mut *mut c_char,
+    out_clamped: *mut bool,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let (d, referencia) = (develop_doc(edit_json)?, develop_doc(ref_json)?);
+        let r = varias::igualar_exposicion(&d, light, &referencia, ref_light)?;
+        *unsafe { out(out_clamped, "out_clamped") }? = r.tope;
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(r.develop).to_json());
+        Ok(())
+    })
+}
+
+/// Con qué ajustes se hizo la foto de `path`, en JSON y sin revelarla (T085): `{"exposicion": segundos, "f", "iso", "luz"}`, con
+/// `null` en lo que el fichero no dice. `luz`, los pasos de luz que recogió, sólo si están los tres.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_shot_json(
+    path: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let bytes = cedar_engine::pipeline::read_original(unsafe { arg_path(path, "path") }?)?;
+        let t = cedar_develop::metadatos::Toma::leer(&bytes);
+        let v = serde_json::json!({"exposicion": t.exposicion, "f": t.f, "iso": t.iso, "luz": t.luz()});
+        put_string(unsafe { out(out_json, "out_json") }?, v.to_string());
+        Ok(())
+    })
+}
+
+/// `edit_json` (de 0.2) con una orden de máscaras de Lightcraft aplicada (T069, DT094): `command` es una de
+/// `cedar_develop::mascaras::ORDENES` (`mask.add`, `mask.adjust`, `mask.brushStroke`…) y `params_json`, sus parámetros, los de
+/// Lightcraft. `active` es el número de la máscara elegida, o −1 si no hay ninguna, y `out_active`, la elegida después.
+/// `width` y `height` son los del original, sin orientar. Una orden desconocida, unos parámetros que Lightcraft rechazaría o
+/// una selección por modelo (sujeto, cielo…), `CEDAR_ERR_INVALID_EDIT`, y no cambia nada.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_mask(
+    edit_json: *const c_char,
+    width: u32,
+    height: u32,
+    active: i64,
+    command: *const c_char,
+    params_json: *const c_char,
+    out_json: *mut *mut c_char,
+    out_active: *mut i64,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        let orden = unsafe { arg_str(command, "command") }?;
+        let p: serde_json::Value = serde_json::from_str(unsafe { arg_str(params_json, "params_json") }?)
+            .map_err(|e| Fail::Engine(cedar_engine::Error::InvalidEdit(format!("params_json: {e}"))))?;
+        let (json, elegida) = unsafe { (out(out_json, "out_json")?, out(out_active, "out_active")?) };
+        let (r, id) = mascaras::aplicar(&d, width, height, u32::try_from(active).ok(), orden, &p)?;
+        *elegida = id.map_or(-1, i64::from);
+        put_string(json, Document::from(r).to_json());
+        Ok(())
+    })
+}
+
+/// Los deslizadores de una máscara para un material (T069), en JSON y con los campos de los controles de
+/// `cedar_develop_inspector_json`; su `id`, sin el `mascara.` de delante, es el campo de `values` en la orden `mask.adjust`.
+/// Sólo vienen los que mueven algo en ese material. Uno desconocido da `CEDAR_ERR_INVALID_EDIT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_mask_controls_json(
+    material: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let m = Material::parse(unsafe { arg_str(material, "material") }?)?;
+        put_string(unsafe { out(out_json, "out_json") }?, mascaras::controles_json(m));
+        Ok(())
+    })
+}
+
+/// Las máscaras de `edit_json` (de 0.2) para la lista de la app (T069), en JSON y en su orden: `id`, `nombre`, `visible`,
+/// `invertida`, `partes` (`clase`, el `kind` de `mask.add` o `modelo`; `operacion`; `invertida`; `nombre`) y `ajustes`, el
+/// valor de cada deslizador por el `id` de `cedar_develop_mask_controls_json`. Sin los trazos de los pinceles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_masks_json(
+    edit_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        put_string(unsafe { out(out_json, "out_json") }?, mascaras::lista_json(&d));
+        Ok(())
+    })
+}
+
 /// Lo que la herramienta de recorte dibuja sobre su vista (I13.5, G3, DT046), en JSON:
 /// `{"cuadro": [[x, y] ×4], "angulo": a, "tamano": [ancho, alto]}`: las esquinas del recorte de `edit_json` (de 0.2) sobre la
 /// foto entera sin recortar, de 0 a 1 desde arriba a la izquierda y en el orden de las asas de Lightcraft (0 arriba a la
@@ -583,11 +796,264 @@ pub unsafe extern "C" fn cedar_develop_crop_view_json(
             "rect": [s.crop.geometry.rect.x0, s.crop.geometry.rect.y0, s.crop.geometry.rect.x1, s.crop.geometry.rect.y1],
             "proporcion": s.crop.aspect.map(|(w, h)| [w, h]),
             "volteo": [s.crop.flip_h, s.crop.flip_v],
-            // G4: «Restringir al recorte» y el modo de la perspectiva automática (`off`, `auto`, `level`…)
-            "restringir": s.geometry.constrain_crop,
-            "perspectiva": s.geometry.upright,
+            // G4: «Restringir al recorte» y el modo de la perspectiva automática (`off`, `auto`, `level`…), los elegidos: con la
+            // geometría apagada, los que volverán con ella
+            "restringir": d.develop.geometry.constrain_crop,
+            "perspectiva": d.develop.geometry.upright,
         });
         put_string(unsafe { out(out_json, "out_json") }?, v.to_string());
+        Ok(())
+    })
+}
+
+/// Las líneas de la perspectiva guiada de `edit_json` (de 0.2; T034), en la vista del revelado recortado (0–1 desde arriba a la
+/// izquierda): `[[[x, y], [x, y]], …]`, con un extremo a `null` si la perspectiva no lo coloca.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_guides_view_json(
+    edit_json: *const c_char,
+    width: u32,
+    height: u32,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        put_string(unsafe { out(out_json, "out_json") }?, lineas::vista(width, height, &d.effective()).to_string());
+        Ok(())
+    })
+}
+
+/// Lo que coge un clic en (`x`, `y`) de la vista (0–1), que mide `view_width` × `view_height` puntos de pantalla, con
+/// `tolerance` puntos de margen: `{"linea": 0, "extremo": 1}`, con `extremo` a `null` en medio de una, o `null` si nada.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_guide_hit_json(
+    edit_json: *const c_char,
+    width: u32,
+    height: u32,
+    x: f64,
+    y: f64,
+    view_width: f64,
+    view_height: f64,
+    tolerance: f64,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        let g = lineas::tocar(width, height, &d.effective(), [x, y], [view_width, view_height], tolerance);
+        put_string(unsafe { out(out_json, "out_json") }?, json(&g)?);
+        Ok(())
+    })
+}
+
+/// `edit_json` (de 0.2) después de un gesto con esas líneas: `{"dibujar": [[x, y], [x, y]]}`, `{"mover": {"linea": 0, "extremo": 1},
+/// "a": [x, y]}` o `{"quitar": 0}`, con los puntos en la vista. `edit_json` es el de antes del gesto. La foto queda enderezada con
+/// ellas; una línea que no llega al 2 % de la foto no cambia nada.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_guide(
+    edit_json: *const c_char,
+    width: u32,
+    height: u32,
+    gesture_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        let g: serde_json::Value = serde_json::from_str(unsafe { arg_str(gesture_json, "gesture_json") }?)
+            .map_err(|e| Fail::Engine(cedar_engine::Error::InvalidEdit(format!("gesture_json: {e}"))))?;
+        put_string(
+            unsafe { out(out_json, "out_json") }?,
+            Document::from(lineas::gesto(&d, width, height, &g)?).to_json(),
+        );
+        Ok(())
+    })
+}
+
+/// Lo que se dibuja sobre la foto de las máscaras de `edit_json` (de 0.2; T069, M3), en JSON:
+/// `[{"id": 1, "partes": [{"asas": [{"asa": 1, "en": [x, y]}, …], "lineas": [{"puntos": [[x, y], …], "final": false}, …]}]}]`,
+/// con los puntos en la vista del revelado recortado (0–1 desde arriba a la izquierda) y `en` a `null` si la perspectiva no lo
+/// coloca. El asa 0 es el centro; en un degradado lineal, 1 y 2, su principio y su final; en uno radial, 1 a 4, los lados
+/// derecho, inferior, izquierdo y superior, y 5, el giro. `final`, la línea del final de uno lineal.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_masks_view_json(
+    edit_json: *const c_char,
+    width: u32,
+    height: u32,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        put_string(unsafe { out(out_json, "out_json") }?, manos::vista(width, height, &d.effective()).to_string());
+        Ok(())
+    })
+}
+
+/// Lo que coge un clic en (`x`, `y`) de la vista (0–1), que mide `view_width` × `view_height` puntos de pantalla, con
+/// `tolerance` puntos de margen: `{"mascara": 1, "parte": 0, "asa": 2}` (`cedar_develop_masks_view_json`), o `null` si nada.
+/// `active`, la máscara elegida o −1: de las demás sólo se coge el centro.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_mask_hit_json(
+    edit_json: *const c_char,
+    width: u32,
+    height: u32,
+    active: i64,
+    x: f64,
+    y: f64,
+    view_width: f64,
+    view_height: f64,
+    tolerance: f64,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        let activa = u32::try_from(active).ok();
+        let g = manos::tocar(width, height, &d.effective(), activa, [x, y], [view_width, view_height], tolerance);
+        put_string(unsafe { out(out_json, "out_json") }?, json(&g)?);
+        Ok(())
+    })
+}
+
+/// `edit_json` (de 0.2) después de un arrastre sobre la foto (T069, M3). `gesture_json` lleva `desde` y `hasta` (puntos de la
+/// vista, 0–1), `alt` y `mayusculas` (⌥ y ⇧, como en Lightcraft), y o bien `agarre` (lo que dio
+/// `cedar_develop_mask_hit_json`: mueve, estira o gira), o bien `dibujar`, los parámetros de `mask.add` (con `kind` `linear` o
+/// `radial`) o, con `op`, los de `mask.addComponent`. `edit_json` es el de antes del gesto: cada paso se calcula desde él.
+/// `active` y `out_active`, como en `cedar_develop_mask`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_mask_drag(
+    edit_json: *const c_char,
+    width: u32,
+    height: u32,
+    active: i64,
+    gesture_json: *const c_char,
+    out_json: *mut *mut c_char,
+    out_active: *mut i64,
+    err: *mut *mut c_char,
+) -> i32 {
+    #[derive(serde::Deserialize)]
+    struct Gesto {
+        #[serde(flatten)]
+        arrastre: manos::Arrastre,
+        agarre: Option<manos::Agarre>,
+        dibujar: Option<serde_json::Value>,
+    }
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        let mal = |e: String| Fail::Engine(cedar_engine::Error::InvalidEdit(format!("gesture_json: {e}")));
+        let g: Gesto =
+            serde_json::from_str(unsafe { arg_str(gesture_json, "gesture_json") }?).map_err(|e| mal(e.to_string()))?;
+        let activa = u32::try_from(active).ok();
+        let (r, id) = match (g.agarre, g.dibujar) {
+            (Some(a), None) => (manos::arrastrar(&d, width, height, a, g.arrastre)?, Some(a.mascara)),
+            (None, Some(p)) => {
+                let clase = p.get("kind").and_then(|k| k.as_str()).unwrap_or_default().to_string();
+                manos::dibujar(&d, width, height, activa, &clase, &p, g.arrastre)?
+            }
+            _ => return Err(mal("tiene que llevar `agarre` o `dibujar`, y sólo uno".into())),
+        };
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(r).to_json());
+        *unsafe { out(out_active, "out_active") }? = id.map_or(-1, i64::from);
+        Ok(())
+    })
+}
+
+/// `edit_json` (de 0.2) con un trazo del pincel (T069, M4). `stroke_json` lleva `points` (puntos de la vista, 0–1) y lo demás
+/// de `mask.brushStroke` (`size`, en lados largos de la foto; `feather`, `flow` y `density`, de 0 a 100; `erase`; `connect`, el
+/// ⇧), y además `name`, el de la máscara si hace falta una nueva, u `op` (`add`, `subtract` o `intersect`), que pinta en otra
+/// parte de la elegida. `edit_json` es el de antes del trazo: mientras se pinta, cada paso lleva todos sus puntos. `active` y
+/// `out_active`, como en `cedar_develop_mask`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_mask_paint(
+    edit_json: *const c_char,
+    width: u32,
+    height: u32,
+    active: i64,
+    stroke_json: *const c_char,
+    out_json: *mut *mut c_char,
+    out_active: *mut i64,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        let mal = |e: String| Fail::Engine(cedar_engine::Error::InvalidEdit(format!("stroke_json: {e}")));
+        let p: serde_json::Value =
+            serde_json::from_str(unsafe { arg_str(stroke_json, "stroke_json") }?).map_err(|e| mal(e.to_string()))?;
+        let puntos: Vec<[f64; 2]> =
+            serde_json::from_value(p.get("points").cloned().unwrap_or_default()).map_err(|e| mal(e.to_string()))?;
+        let (r, id) = manos::pintar(&d, width, height, u32::try_from(active).ok(), &puntos, &p)?;
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(r).to_json());
+        *unsafe { out(out_active, "out_active") }? = id.map_or(-1, i64::from);
+        Ok(())
+    })
+}
+
+/// El radio de un pincel de tamaño 1 en la vista de `edit_json` (de 0.2), en anchos de ella: el del círculo del cursor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_brush_radius(
+    edit_json: *const c_char,
+    width: u32,
+    height: u32,
+    out_radius: *mut f64,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        *unsafe { out(out_radius, "out_radius") }? = manos::radio(width, height, &d.effective());
+        Ok(())
+    })
+}
+
+/// `edit_json` (de 0.2) con un deslizador de un rango en `value`, de 0 a 100 (T069, M5): `field` es `desde`, `hasta` o
+/// `suavidad` en uno de luminancia, y `amplitud` en uno de color; `mask` y `part`, la máscara y cuál de sus partes. Un extremo
+/// se para en el otro. Lo que no exista, `CEDAR_ERR_INVALID_EDIT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_mask_range(
+    edit_json: *const c_char,
+    mask: i64,
+    part: u32,
+    field: *const c_char,
+    value: f64,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        let campo = unsafe { arg_str(field, "field") }?;
+        let id = u32::try_from(mask)
+            .map_err(|_| Fail::Engine(cedar_engine::Error::InvalidEdit(format!("no hay máscara {mask}"))))?;
+        let r = rangos::ajustar(&d, id, part as usize, campo, value)?;
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(r).to_json());
+        Ok(())
+    })
+}
+
+/// El cuentagotas de los rangos (T069, M5): `edit_json` (de 0.2) con el color del punto (`x`, `y`) de la vista recortada, de 0
+/// a 1, en un rango. `params_json` dice en cuál: `parte`, el de esa parte de la máscara elegida; `op` (`add`, `subtract` o
+/// `intersect`), uno nuevo que se junta con ella; ninguno, una máscara nueva que se llama `name`. Uno nuevo es de `clase`,
+/// `luminanceRange` o `colorRange`. Con `suma` (⇧) se añade a lo que hay: hasta cinco colores, o la luminancia ensanchada hasta
+/// ese tono. `active` y `out_active`, como en `cedar_develop_mask`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_pick_range(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    active: i64,
+    x: f64,
+    y: f64,
+    params_json: *const c_char,
+    out_json: *mut *mut c_char,
+    out_active: *mut i64,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let d = develop_doc(edit_json)?;
+        let p: serde_json::Value = serde_json::from_str(unsafe { arg_str(params_json, "params_json") }?)
+            .map_err(|e| Fail::Engine(cedar_engine::Error::InvalidEdit(format!("params_json: {e}"))))?;
+        let (r, id) = s.0.pick_range(&d, u32::try_from(active).ok(), x, y, &p)?;
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(r).to_json());
+        *unsafe { out(out_active, "out_active") }? = id.map_or(-1, i64::from);
         Ok(())
     })
 }
@@ -723,9 +1189,9 @@ pub unsafe extern "C" fn cedar_develop_with_preset(
 }
 
 /// Lee un preset de Lightroom o de Camera Raw (`.xmp`, `.lrtemplate`, o una foto con sus ajustes dentro) del fichero `path`
-/// (T047, DT077): `{"nombre", "grupo", "ajustes", "perdido"}`. `grupo` puede ser null; `ajustes` es un texto JSON, el que
-/// recibe `cedar_develop_with_settings`; `perdido`, lo que el preset lleva y CedarLabs no trae. Un fichero sin ajustes que se
-/// entiendan es un error.
+/// (T047, DT077): `{"nombre", "grupo", "ajustes", "perdido", "deMascara"}`. `grupo` puede ser null; `ajustes` es un texto JSON,
+/// el que recibe `cedar_develop_with_settings` o, si `deMascara` (T071, DT144), los valores de `mask.applyEffect`; `perdido`, lo
+/// que el preset lleva y CedarLabs no trae. Un fichero sin ajustes que se entiendan es un error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cedar_develop_lightroom_read(
     path: *const c_char,
@@ -734,7 +1200,8 @@ pub unsafe extern "C" fn cedar_develop_lightroom_read(
 ) -> i32 {
     call(err, || {
         let l = lightroom::leer_fichero(Path::new(unsafe { arg_str(path, "path") }?))?;
-        let v = serde_json::json!({"nombre": l.nombre, "grupo": l.grupo, "ajustes": l.ajustes.to_string(), "perdido": l.perdido});
+        let v = serde_json::json!({"nombre": l.nombre, "grupo": l.grupo, "ajustes": l.ajustes.to_string(),
+            "perdido": l.perdido, "deMascara": l.de_mascara});
         put_string(unsafe { out(out_json, "out_json") }?, v.to_string());
         Ok(())
     })
@@ -784,7 +1251,7 @@ pub unsafe extern "C" fn cedar_develop_lightroom_write(
     call(err, || {
         let (nombre, grupo) = (unsafe { arg_str(name, "name") }?, unsafe { arg_str(group, "group") }?);
         let e = match (edit_json.is_null(), preset_id.is_null(), settings_json.is_null()) {
-            (false, true, true) => lightroom::escribir_revelado(nombre, grupo, &develop_doc(edit_json)?)?,
+            (false, true, true) => lightroom::escribir_revelado(nombre, grupo, &*develop_doc(edit_json)?)?,
             (true, false, true) => {
                 let id = unsafe { arg_str(preset_id, "preset_id") }?;
                 let p = presets::preset(id)
@@ -815,6 +1282,27 @@ pub unsafe extern "C" fn cedar_develop_look_json(
     call(err, || {
         let d = develop_doc(edit_json)?;
         put_string(unsafe { out(out_json, "out_json") }?, d.look_json());
+        Ok(())
+    })
+}
+
+/// La interpretación de un documento de 0.2, en JSON: `material`, `asignado` (el perfil asignado al original, o nada) y
+/// `avanzado` (la conversión del negativo). La app la pregunta varias veces por paso, y el documento entero puede llevar
+/// cientos de kilobytes de trazos (T071).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_interpretation_json(
+    edit_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        let v = serde_json::json!({
+            "material": d.interpretation.material,
+            "asignado": d.interpretation.assign,
+            "avanzado": d.negative_advanced(),
+        });
+        put_string(unsafe { out(out_json, "out_json") }?, json(&v)?);
         Ok(())
     })
 }
@@ -990,7 +1478,251 @@ pub unsafe extern "C" fn cedar_session_pick_negative_gray(
 ) -> i32 {
     call(err, || {
         let s = unsafe { arg_ref(s, "session") }?;
-        let d = s.0.pick_negative_gray(&develop_doc(edit_json)?, x, y)?;
+        let d = s.0.pick_negative_gray(&*develop_doc(edit_json)?, x, y)?;
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(d).to_json());
+        Ok(())
+    })
+}
+
+/// Lo que la foto se pone sola (T079): `edit_json` (de 0.2) con lo que pide lo que hay dentro del recorte. `what`: `light` («Auto»:
+/// la exposición y los tonos), `balance` (el balance de blancos), `fix` (los dos; el balance, sólo si hay una dominante clara; T100) o
+/// `bw_mix` (la mezcla del blanco y negro, y la foto pasa a blanco y negro). Donde no se ofrece (los tres primeros, en un negativo),
+/// `CEDAR_ERR_INVALID_EDIT` con el motivo.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_auto(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    what: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let d = develop_doc(edit_json)?;
+        let r = match unsafe { arg_str(what, "what") }? {
+            "light" => s.0.auto_light(&d)?,
+            "balance" => s.0.auto_balance(&d)?,
+            "fix" => s.0.auto_fix(&d)?,
+            "bw_mix" => s.0.auto_bw_mix(&d)?,
+            otro => {
+                return Err(Fail::Engine(cedar_engine::Error::InvalidEdit(format!(
+                    "no hay nada automático que se llame «{otro}»"
+                ))));
+            }
+        };
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(r).to_json());
+        Ok(())
+    })
+}
+
+/// El cuentagotas del balance de blancos (T079): lo que hay alrededor del punto (`x`, `y`) de la vista, de 0 a 1, sale gris.
+/// `out_rest`, cuánto color le queda (de 0 a 1) si la dominante no cabía en los topes, o -1 si cabía. Quemado, casi negro o sin
+/// un color que domine, `CEDAR_ERR_INVALID_EDIT` con el motivo. `part` (T095), el lado del cuadro que mide, en lados largos de la
+/// foto (de 0,002 a 0,04), o 0, el de siempre.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_pick_balance(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    x: f64,
+    y: f64,
+    part: f64,
+    out_json: *mut *mut c_char,
+    out_rest: *mut f64,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let b = s.0.pick_balance_sized(&*develop_doc(edit_json)?, x, y, part)?;
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(b.documento).to_json());
+        *unsafe { out(out_rest, "out_rest") }? = b.resto.unwrap_or(-1.0);
+        Ok(())
+    })
+}
+
+/// Los píxeles que tiene de lado el cuadro que mide el cuentagotas del balance con ese `part` (T095).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_balance_side(
+    s: *const CedarSession,
+    part: f64,
+    out_side: *mut u32,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        *unsafe { out(out_side, "out_side") }? = s.0.balance_side(part)?;
+        Ok(())
+    })
+}
+
+/// `edit_json` (de 0.2) con una orden de Lightcraft sobre la curva de tonos (T080): `develop.curve` (`{channel, points}`),
+/// `curve.reset` (`{channel}`) o `curve.applyPreset` (`{name}`). Una curva recta se guarda sin puntos.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_curve(
+    edit_json: *const c_char,
+    command: *const c_char,
+    params_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        let orden = unsafe { arg_str(command, "command") }?;
+        let p: serde_json::Value = serde_json::from_str(unsafe { arg_str(params_json, "params_json") }?)
+            .map_err(|e| Fail::Engine(cedar_engine::Error::InvalidEdit(format!("params_json: {e}"))))?;
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(curva::aplicar(&d, orden, &p)?).to_json());
+        Ok(())
+    })
+}
+
+/// La curva de tonos de `edit_json` (de 0.2) para dibujarla (T080), en JSON: `canales` (los que se ofrecen: `id`, `puntos` y
+/// `linea`, pares de 0 a 1 que se unen por rectas y son lo que aplica el revelado), `zonas` (la de los cuatro deslizadores, o
+/// `null` si están a cero) y `hecha` (el nombre de la curva hecha que lleva, o `null`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_curve_json(
+    edit_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        put_string(unsafe { out(out_json, "out_json") }?, curva::vista_json(&d));
+        Ok(())
+    })
+}
+
+/// Cuántos píxeles de la foto (a 256 de lado, dentro del recorte) entran en cada uno de los 256 niveles de la curva `channel`
+/// (T080). `out_counts`, 256 números.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_curve_histogram(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    channel: *const c_char,
+    out_counts: *mut u32,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let h = s.0.curve_histogram(&*develop_doc(edit_json)?, unsafe { arg_str(channel, "channel") }?)?;
+        unsafe { out(out_counts, "out_counts") }?;
+        // SAFETY: no es nulo, y quien llama da sitio para 256.
+        unsafe { std::slice::from_raw_parts_mut(out_counts, 256) }.copy_from_slice(&h);
+        Ok(())
+    })
+}
+
+/// Por qué sitio de la curva `channel`, de 0 a 1, entra lo que hay en el punto (`x`, `y`) de la vista, de 0 a 1 (T080).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_curve_input(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    channel: *const c_char,
+    x: f64,
+    y: f64,
+    out_input: *mut f64,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        *unsafe { out(out_input, "out_input") }? =
+            s.0.curve_input(&*develop_doc(edit_json)?, unsafe { arg_str(channel, "channel") }?, x, y)?;
+        Ok(())
+    })
+}
+
+/// `edit_json` (de 0.2) con una orden de Lightcraft sobre el color (T081): `pointColor.pick` (`{lum, chroma, hue}`, lo que da
+/// `cedar_session_color_at`), `pointColor.delete` (`{index}`) o `develop.targeted` (`{target, lum, chroma, hue, delta}`, con `target`
+/// `hue`, `sat` o `lum`). Lo que no se puede, `CEDAR_ERR_INVALID_EDIT` con el motivo para enseñarlo.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_color(
+    edit_json: *const c_char,
+    command: *const c_char,
+    params_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        let orden = unsafe { arg_str(command, "command") }?;
+        let p: serde_json::Value = serde_json::from_str(unsafe { arg_str(params_json, "params_json") }?)
+            .map_err(|e| Fail::Engine(cedar_engine::Error::InvalidEdit(format!("params_json: {e}"))))?;
+        put_string(
+            unsafe { out(out_json, "out_json") }?,
+            Document::from(color_punto::aplicar(&d, orden, &p)?).to_json(),
+        );
+        Ok(())
+    })
+}
+
+/// Los colores cogidos de `edit_json` (de 0.2) para dibujarlos (T081), en JSON: `puntos` (`color`, el cogido, y `queda`, en qué se
+/// convierte, en sRGB de 0 a 1; `neutro`; y `controles`, como los de `cedar_develop_inspector_json`), `maximo`, y `motivo` (por qué
+/// ahora no actúan, o `null`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_point_colors_json(
+    edit_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = develop_doc(edit_json)?;
+        put_string(unsafe { out(out_json, "out_json") }?, color_punto::vista_json(&d));
+        Ok(())
+    })
+}
+
+/// El color que hay en el punto (`x`, `y`) de la vista, de 0 a 1, donde actúa la herramienta (T081): `target` `point`, el que
+/// recibiría un color por punto nuevo; `hue`, `sat` o `lum`, el que recibe la mezcla de color. En JSON: `lum`, `chroma`, `hue` (OkLCh,
+/// en grados) y `bandas` (`id` y `peso`, de 0 a 1: los deslizadores que mueve arrastrar ahí; vacía con `point`). Arrastrar sobre un
+/// gris, `CEDAR_ERR_INVALID_EDIT` con el motivo.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_color_at(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    target: *const c_char,
+    x: f64,
+    y: f64,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let d = develop_doc(edit_json)?;
+        let que = unsafe { arg_str(target, "target") }?;
+        let punto = que == "point";
+        let etapa = if punto { color_punto::Etapa::Punto } else { color_punto::Etapa::Mezclador };
+        let color = s.0.color_at(&d, x, y, etapa)?;
+        let bandas = if punto { Vec::new() } else { color_punto::bandas(&d, que, color)? };
+        let mut j = color.json();
+        j["bandas"] = bandas.iter().map(|(id, peso)| serde_json::json!({"id": id, "peso": peso})).collect();
+        put_string(unsafe { out(out_json, "out_json") }?, j.to_string());
+        Ok(())
+    })
+}
+
+/// `edit_json` (de 0.2) con el balance de blancos de la cámara, o del escaneo (T079).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_balance_as_shot(
+    edit_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = automatico::balance_original(&*develop_doc(edit_json)?)?;
+        put_string(unsafe { out(out_json, "out_json") }?, Document::from(d).to_json());
+        Ok(())
+    })
+}
+
+/// `to_json` (de 0.2) con sólo una parte, `amount` de 0 a 1, de lo que su balance de blancos cambia desde el de `from_json` (T079).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_develop_balance_partial(
+    from_json: *const c_char,
+    to_json: *const c_char,
+    amount: f64,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let d = automatico::balance_parcial(&*develop_doc(from_json)?, &*develop_doc(to_json)?, amount)?;
         put_string(unsafe { out(out_json, "out_json") }?, Document::from(d).to_json());
         Ok(())
     })
@@ -1009,7 +1741,7 @@ pub unsafe extern "C" fn cedar_session_judge_negative(
 ) -> i32 {
     call(err, || {
         let s = unsafe { arg_ref(s, "session") }?;
-        let j = s.0.judge_negative(&develop_doc(edit_json)?)?;
+        let j = s.0.judge_negative(&*develop_doc(edit_json)?)?;
         put_string(unsafe { out(out_json, "out_json") }?, serde_json::to_string(&j).expect("el juicio se serializa"));
         Ok(())
     })
@@ -1027,7 +1759,7 @@ pub unsafe extern "C" fn cedar_session_lab_print(
 ) -> i32 {
     call(err, || {
         let s = unsafe { arg_ref(s, "session") }?;
-        let d = s.0.with_lab_print(&develop_doc(edit_json)?)?;
+        let d = s.0.with_lab_print(&*develop_doc(edit_json)?)?;
         put_string(unsafe { out(out_json, "out_json") }?, Document::from(d).to_json());
         Ok(())
     })
@@ -1047,7 +1779,7 @@ pub unsafe extern "C" fn cedar_session_find_dust(
 ) -> i32 {
     call(err, || {
         let s = unsafe { arg_ref(s, "session") }?;
-        let m = s.0.find_dust(&develop_doc(edit_json)?, sensitivity)?;
+        let m = s.0.find_dust(&*develop_doc(edit_json)?, sensitivity)?;
         put_string(unsafe { out(out_json, "out_json") }?, serde_json::to_string(&m).expect("las motas se serializan"));
         Ok(())
     })
@@ -1068,7 +1800,7 @@ pub unsafe extern "C" fn cedar_session_remove_dust(
         let motas: Vec<cedar_develop::retoque::Mota> =
             serde_json::from_str(unsafe { arg_str(dust_json, "dust_json") }?)
                 .map_err(|e| cedar_engine::Error::InvalidEdit(format!("las motas no se entienden: {e}")))?;
-        let d = s.0.remove_dust(&develop_doc(edit_json)?, &motas)?;
+        let d = s.0.remove_dust(&*develop_doc(edit_json)?, &motas)?;
         put_string(unsafe { out(out_json, "out_json") }?, Document::from(d).to_json());
         Ok(())
     })
@@ -1090,7 +1822,7 @@ pub unsafe extern "C" fn cedar_session_retouch(
         let s = unsafe { arg_ref(s, "session") }?;
         let puntos: Vec<[f64; 2]> = serde_json::from_str(unsafe { arg_str(points_json, "points_json") }?)
             .map_err(|e| cedar_engine::Error::InvalidEdit(format!("los puntos no se entienden: {e}")))?;
-        let d = s.0.retouch(&develop_doc(edit_json)?, &puntos, radius)?;
+        let d = s.0.retouch(&*develop_doc(edit_json)?, &puntos, radius)?;
         put_string(unsafe { out(out_json, "out_json") }?, Document::from(d).to_json());
         Ok(())
     })
@@ -1106,7 +1838,7 @@ pub unsafe extern "C" fn cedar_session_retouches_json(
 ) -> i32 {
     call(err, || {
         let s = unsafe { arg_ref(s, "session") }?;
-        let m = s.0.retouches(&develop_doc(edit_json)?)?;
+        let m = s.0.retouches(&*develop_doc(edit_json)?)?;
         put_string(
             unsafe { out(out_json, "out_json") }?,
             serde_json::to_string(&m).expect("los retoques se serializan"),
@@ -1125,7 +1857,7 @@ pub unsafe extern "C" fn cedar_develop_without_retouch(
     err: *mut *mut c_char,
 ) -> i32 {
     call(err, || {
-        let d = cedar_develop::retoque::sin(&develop_doc(edit_json)?, usize::try_from(index).ok())?;
+        let d = cedar_develop::retoque::sin(&*develop_doc(edit_json)?, usize::try_from(index).ok())?;
         put_string(unsafe { out(out_json, "out_json") }?, Document::from(d).to_json());
         Ok(())
     })
@@ -1143,7 +1875,7 @@ pub unsafe extern "C" fn cedar_session_negative_balance(
 ) -> i32 {
     call(err, || {
         let s = unsafe { arg_ref(s, "session") }?;
-        let d = s.0.with_negative_balance(&develop_doc(edit_json)?, neutral != 0)?;
+        let d = s.0.with_negative_balance(&*develop_doc(edit_json)?, neutral != 0)?;
         put_string(unsafe { out(out_json, "out_json") }?, Document::from(d).to_json());
         Ok(())
     })
@@ -1210,7 +1942,7 @@ pub unsafe extern "C" fn cedar_session_pick_negative_base(
 ) -> i32 {
     call(err, || {
         let s = unsafe { arg_ref(s, "session") }?;
-        let d = s.0.pick_negative_base(&develop_doc(edit_json)?, x, y)?;
+        let d = s.0.pick_negative_base(&*develop_doc(edit_json)?, x, y)?;
         put_string(unsafe { out(out_json, "out_json") }?, Document::from(d).to_json());
         Ok(())
     })
@@ -1255,6 +1987,30 @@ pub unsafe extern "C" fn cedar_session_auto_straighten(
         let d = develop_doc(edit_json)?;
         let (d, angulo) = s.0.auto_enderezar(&d)?;
         let v = serde_json::json!({"doc": serde_json::from_str::<serde_json::Value>(&Document::from(d).to_json()).expect("json"), "angle": angulo});
+        put_string(unsafe { out(out_json, "out_json") }?, v.to_string());
+        Ok(())
+    })
+}
+
+/// «Recortar al fotograma» (T097): busca el fotograma de 35 mm en el escaneo de un negativo con margen y devuelve
+/// `{"doc": …, "reason": null}`, el documento con el recorte y el giro que lo dejan solo y el negativo vuelto a medir dentro. Si no se
+/// ve con seguridad, el mismo documento y por qué: `sin_base` (no hay película sin exponer a la vista), `sin_borde` (nada que quitar)
+/// o `no_cuadra` (lo que queda dentro no mide lo que un fotograma de 35 mm). Otro material, `CEDAR_ERR_INVALID_EDIT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_crop_to_frame(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let d = develop_doc(edit_json)?;
+        let (d, motivo) = match s.0.crop_to_frame(&d)? {
+            Ok(d) => (Document::from(d), None),
+            Err(m) => (Document::from(Develop::clone(&d)), Some(m)),
+        };
+        let v = serde_json::json!({"doc": serde_json::from_str::<serde_json::Value>(&d.to_json()).expect("json"), "reason": motivo});
         put_string(unsafe { out(out_json, "out_json") }?, v.to_string());
         Ok(())
     })
@@ -1498,6 +2254,8 @@ struct FotoLote {
     document: serde_json::Value,
     #[serde(default)]
     film: Option<CarreteLote>,
+    #[serde(default)]
+    info: Option<cedar_develop::datos::Datos>,
 }
 
 /// El carrete de una foto del lote, para `{carrete}`, `{fotograma}` y `{emulsion}` (X8).
@@ -1513,7 +2271,8 @@ struct CarreteLote {
 }
 
 /// Exporta por lotes (I13.4, X5, DT039; X8, DT042): `request_json` es `{"items": [{"source": ruta del original,
-/// "document": su documento, "film": {"roll", "frame", "emulsion"} si está en un carrete}], "dir": carpeta, "recipe":
+/// "document": su documento, "film": {"roll", "frame", "emulsion"} si está en un carrete, "info": lo escrito a mano de ella
+/// (T018: `title`, `caption`, `artist`, `copyright`, `captured`, `camera` y `lens`, los que haya)}], "dir": carpeta, "recipe":
 /// parámetros de una receta de exportación, "conflict": "unique" | "overwrite" | "skip", "protect": [originales sobre los
 /// que no escribir además de los del lote], "lanes": null o un número, "now": la hora local del lote en ISO 8601}` (`film`,
 /// `conflict`, `protect`, `lanes` y `now`, opcionales; sin `now`, la del reloj; `dir`, opcional si la receta exporta junto
@@ -1536,12 +2295,14 @@ pub unsafe extern "C" fn cedar_export_batch(
         let settings = ExportSettings::from_params(&p.recipe)
             .map_err(|e| cedar_engine::Error::InvalidEdit(format!("receta de exportación: {e}")))?;
         let mut films = Vec::with_capacity(p.items.len());
+        let mut datos = Vec::with_capacity(p.items.len());
         let items = p
             .items
             .into_iter()
             .map(|f| {
                 let c = f.film.unwrap_or_default();
                 films.push(Film { roll: c.roll, frame: c.frame, emulsion: c.emulsion });
+                datos.push(f.info.unwrap_or_default().limpios()?);
                 Ok(BatchItem { source: f.source, document: Document::from_json(&f.document.to_string())? })
             })
             .collect::<Result<Vec<_>, Fail>>()?;
@@ -1559,7 +2320,7 @@ pub unsafe extern "C" fn cedar_export_batch(
             protect: &p.protect,
             lanes: p.lanes,
         };
-        let x = BatchExtras { films: &films, now: p.now.as_deref() };
+        let x = BatchExtras { films: &films, datos: &datos, now: p.now.as_deref() };
         let rep = export_batch_with(&b, &x, cancel_flag(cancel), &mut |hechas, _| {
             if let Some(pr) = prog {
                 pr.done.store(hechas as u64, Ordering::Relaxed);
@@ -1572,7 +2333,7 @@ pub unsafe extern "C" fn cedar_export_batch(
 
 // ── Sesión ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-/// Abre una imagen (TIFF, JPEG o PNG). El original sólo se lee.
+/// Abre una imagen (TIFF, JPEG, PNG o el RAW de una cámara). El original sólo se lee.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cedar_session_open(
     path: *const c_char,
@@ -1726,6 +2487,98 @@ pub unsafe extern "C" fn cedar_session_render_uncropped(
     })
 }
 
+/// La vista de 8 bits con la máscara `mask` de `edit_json` (de 0.2) pintada encima, con la cobertura que usa el revelado (T069, M3).
+/// `colour`: 0 rojo, 1 verde, 2 azul, 3 amarillo, 4 blanco. `max_side` 0 = resolución completa. No cambia el histograma de la sesión.
+/// Sin esa máscara o ese color, `CEDAR_ERR_INVALID_EDIT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_render_mask(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    mask: u32,
+    colour: u32,
+    max_side: u32,
+    cancel: *const CedarCancel,
+    out_buffer: *mut CedarImageBuffer,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let o = unsafe { out(out_buffer, "out_buffer") }?;
+        let doc = unsafe { edit_doc(edit_json) }?;
+        let r = s.0.render_mascara(&doc, mask, colour as usize, max_side, cancel_flag(cancel))?;
+        empaquetar(r.into(), o);
+        Ok(())
+    })
+}
+
+/// La vista de 8 bits con lo que alcanza el color cogido `index` de `edit_json` (de 0.2) como es y lo demás en gris y más oscuro
+/// (T081), con lo que pesa en el revelado; `max_side` 0 = resolución completa. No cambia el histograma de la sesión. Sin ese color, o
+/// en blanco y negro, `CEDAR_ERR_INVALID_EDIT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_render_point_range(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    index: u32,
+    max_side: u32,
+    cancel: *const CedarCancel,
+    out_buffer: *mut CedarImageBuffer,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let o = unsafe { out(out_buffer, "out_buffer") }?;
+        let doc = unsafe { edit_doc(edit_json) }?;
+        let r = s.0.render_alcance(&doc, index as usize, max_side, cancel_flag(cancel))?;
+        empaquetar(r.into(), o);
+        Ok(())
+    })
+}
+
+/// La vista de 8 bits de `edit_json` (de 0.2) que ayuda a mover el control `control` (T088, la de Lightcraft al arrastrarlo con ⌥): lo
+/// que se quema o se pierde en los de la luz, y lo que miran los de enfoque y ruido. Los que tienen una llevan `vista` en
+/// `cedar_inspector_json`; con otro, `CEDAR_ERR_INVALID_EDIT`. `max_side` 0 = resolución completa. No cambia el histograma.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_render_control(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    control: *const c_char,
+    max_side: u32,
+    cancel: *const CedarCancel,
+    out_buffer: *mut CedarImageBuffer,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let o = unsafe { out(out_buffer, "out_buffer") }?;
+        let doc = unsafe { edit_doc(edit_json) }?;
+        let r = s.0.render_control(&doc, unsafe { arg_str(control, "control") }?, max_side, cancel_flag(cancel))?;
+        empaquetar(r.into(), o);
+        Ok(())
+    })
+}
+
+/// Las motas en negativo (T088): blanco donde algo pequeño destaca de lo de alrededor, negro lo demás. `sensitivity`, de 0 a 100: con
+/// más, las más tenues; fuera, `CEDAR_ERR_INVALID_EDIT`. `max_side` 0 = resolución completa. No cambia el histograma.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_render_spots(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    sensitivity: u32,
+    max_side: u32,
+    cancel: *const CedarCancel,
+    out_buffer: *mut CedarImageBuffer,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let o = unsafe { out(out_buffer, "out_buffer") }?;
+        let doc = unsafe { edit_doc(edit_json) }?;
+        let r = s.0.render_motas(&doc, sensitivity.min(255) as u8, max_side, cancel_flag(cancel))?;
+        empaquetar(r.into(), o);
+        Ok(())
+    })
+}
+
 /// T038: calcula ya (en el pool de fondo de QoS `utility`, y vuelve al acabar) los modelos de ruido que necesitará el primer
 /// borrador de un arrastre del ruido de color a `max_side` px, y los deja donde ese revelado los toma
 /// (`Session::precalentar_ruido`); `crop` 0, el de la vista sin recortar (la herramienta de recorte abierta).
@@ -1762,6 +2615,113 @@ pub unsafe extern "C" fn cedar_session_histogram_json(
         let s = unsafe { arg_ref(s, "session") }?;
         let doc = unsafe { edit_doc(edit_json) }?;
         put_string(unsafe { out(out_json, "out_json") }?, json(&s.0.histogram(&doc)?)?);
+        Ok(())
+    })
+}
+
+/// Lo que hay en el punto (`x`, `y`) de la vista de `edit_json` (de 0.2), de 0 a 1, en JSON (T086): `{"punto": {"srgb": [R, G, B] de 0
+/// a 255, "lab": [L*, a*, b*], "vector": [x, y] en el dibujo del vectorscopio}, "densidad": …}`. `densidad` es `null` si no es un
+/// negativo o no se sabe cuál es la base de su película; si no, `{"sobre_base": [R, G, B], "sin_imagen", "elegida"}`. Si la vista de ese
+/// documento no se está enseñando, o lleva marcas pintadas encima, `CEDAR_ERR_INVALID_EDIT` y el motivo.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_read_point_json(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    x: f64,
+    y: f64,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let o = unsafe { out(out_json, "out_json") }?;
+        let d = develop_doc(edit_json)?;
+        let punto = s.0.read_point(&d, x, y)?;
+        let densidad = if d.interpretation.negative.is_some() { s.0.film_density(&d, x, y)? } else { None };
+        put_string(o, serde_json::json!({"punto": punto, "densidad": densidad}).to_string());
+        Ok(())
+    })
+}
+
+/// Los medidores de [`cedar_session_scope`].
+pub const CEDAR_SCOPE_WAVEFORM: u32 = 0;
+pub const CEDAR_SCOPE_VECTORSCOPE: u32 = 1;
+
+/// El dibujo de un medidor de `edit_json` (de 0.2), a 8 bits en sRGB (T086): la forma de onda de los tres canales, uno al lado de
+/// otro, o el vectorscopio (`kind`: `CEDAR_SCOPE_*`). Sale de la última vista de ese documento, o de un render de 1024 px. Sin
+/// marcas: dónde van lo dice [`cedar_scope_guides_json`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_scope(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    kind: u32,
+    out_buffer: *mut CedarImageBuffer,
+    err: *mut *mut c_char,
+) -> i32 {
+    use cedar_develop::{StandardSpace, leer, perfiles};
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let o = unsafe { out(out_buffer, "out_buffer") }?;
+        let d = develop_doc(edit_json)?;
+        let dibujo = match kind {
+            CEDAR_SCOPE_WAVEFORM => leer::dibujar_onda(&s.0.waveform(&d)?),
+            CEDAR_SCOPE_VECTORSCOPE => leer::dibujar_vectorscopio(&s.0.vectorscope(&d)?),
+            _ => return Err(Fail::Arg(format!("kind = {kind}; sólo la forma de onda (0) o el vectorscopio (1)"))),
+        };
+        let icc = perfiles::profile(StandardSpace::Srgb.output());
+        empaquetar(cedar_develop::sesion::SharedView { buffer: std::sync::Arc::new(dibujo), icc }, o);
+        Ok(())
+    })
+}
+
+/// El histograma de `edit_json` (de 0.2) en L*a*b* (T095), en JSON: `{"l": [101], "a": [256], "b": [256], "total"}`, una casilla por
+/// unidad, y el 0 de a* y b* en la 128. De la misma vista que los medidores de [`cedar_session_scope`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_lab_histogram_json(
+    s: *const CedarSession,
+    edit_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let h = s.0.lab_histogram(&*develop_doc(edit_json)?)?;
+        let v = serde_json::json!({"l": &h.l[..], "a": &h.a[..], "b": &h.b[..], "total": h.total});
+        put_string(unsafe { out(out_json, "out_json") }?, v.to_string());
+        Ok(())
+    })
+}
+
+/// Las marcas de los dibujos de [`cedar_session_scope`], en JSON (T086): `{"colores": [{"nombre", "en": [x, y]}], "piel", "canales"}`, en
+/// partes del dibujo desde arriba a la izquierda. `colores` son las seis barras en el vectorscopio; `piel`, la línea de la piel; y
+/// `canales`, dónde empieza y acaba cada canal de la forma de onda.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_scope_guides_json(out_json: *mut *mut c_char, err: *mut *mut c_char) -> i32 {
+    call(err, || {
+        put_string(unsafe { out(out_json, "out_json") }?, cedar_develop::leer::guias().to_string());
+        Ok(())
+    })
+}
+
+/// Con qué y cómo se hizo la foto, en JSON (T086): cámara, objetivo, focal, exposición, f, ISO, fecha, autor… con `null` en lo que el
+/// fichero no dice. `ubicacion` sólo dice si el fichero la lleva, no dónde es. En una película son los de la copia, salvo lo que se
+/// haya escrito a mano: `info_json` son esos datos (los de `info` en `cedar_export_batch`), o NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_session_shot_json(
+    s: *const CedarSession,
+    info_json: *const c_char,
+    out_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let s = unsafe { arg_ref(s, "session") }?;
+        let datos: cedar_develop::datos::Datos = if info_json.is_null() {
+            Default::default()
+        } else {
+            serde_json::from_str(unsafe { arg_str(info_json, "info_json") }?)
+                .map_err(|e| Fail::Arg(format!("los datos de la foto: {e}")))?
+        };
+        put_string(unsafe { out(out_json, "out_json") }?, json(&s.0.metadatos().con(&datos.limpios()?).ficha())?);
         Ok(())
     })
 }
@@ -1939,6 +2899,24 @@ pub unsafe extern "C" fn cedar_library_open(
     })
 }
 
+/// Lo que se le pide a una biblioteca **sin abrirla** (`cedar_library::copias`, T090): sus copias, la de hoy, recuperar una o
+/// empezar de nuevo. Recuperar y empezar de nuevo, con la biblioteca cerrada. La respuesta, en JSON.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cedar_library_file_request(
+    path: *const c_char,
+    request_json: *const c_char,
+    out_response_json: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    call(err, || {
+        let r = cedar_library::copias::request(unsafe { arg_path(path, "path") }?, unsafe {
+            arg_str(request_json, "request_json")
+        }?)?;
+        put_string(unsafe { out(out_response_json, "out_response_json") }?, r);
+        Ok(())
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cedar_library_free(l: *mut CedarLibrary) {
     if !l.is_null() {
@@ -2010,6 +2988,7 @@ mod tests {
             (E::WouldOverwriteOriginal(String::new()), CEDAR_ERR_WOULD_OVERWRITE_ORIGINAL),
             (E::Encode(String::new()), CEDAR_ERR_ENCODE),
             (E::Library(String::new()), CEDAR_ERR_LIBRARY),
+            (E::LibraryDamaged(String::new()), CEDAR_ERR_LIBRARY_DAMAGED),
             (E::Internal(String::new()), CEDAR_ERR_INTERNAL),
         ];
         for (e, c) in casos {

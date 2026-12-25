@@ -71,6 +71,7 @@ pub fn resolution(bytes: &[u8]) -> Option<Resolution> {
         SourceFormat::Tiff => tiff_resolution(bytes),
         SourceFormat::Jpeg => jpeg_resolution(bytes),
         SourceFormat::Png => png_resolution(bytes),
+        SourceFormat::Raw(_) => None,
     }
 }
 

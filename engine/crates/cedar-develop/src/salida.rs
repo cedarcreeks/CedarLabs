@@ -101,6 +101,9 @@ pub struct ExportOptions {
     pub metadata: MetadataPolicy,
     /// Quitar la ubicación (GPS, sububicación, ciudad, provincia y país) con cualquier política.
     pub remove_location: bool,
+    /// Una foto que sale sin color se escribe con un solo canal y un perfil gris (T012, DT104). Es de CedarLabs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gray_if_neutral: bool,
     /// Los derechos que van en lugar de los del original (I13.4, X4); `None`, los del original.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rights: Option<Rights>,

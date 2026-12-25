@@ -3005,8 +3005,11 @@ name = "oraculo_lightcraft"
 version = "0.0.0"
 dependencies = [
  "lightcraft-catalog",
+ "lightcraft-color",
  "lightcraft-develop",
  "lightcraft-engine",
+ "lightcraft-geom",
+ "lightcraft-pipeline",
  "lightcraft-raster",
  "lightcraft-scenes",
  "serde_json",

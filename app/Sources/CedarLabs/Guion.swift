@@ -25,9 +25,16 @@ final class Guion {
     private var miniaturasFalladas = false
     private var fallos: [String] = []
 
+    static let identificadorDePruebas = "com.cedarcreeks.CedarLabs.pruebas"
+
     static let activo: Guion? = {
         let a = CommandLine.arguments
         guard let i = a.firstIndex(of: "--guion"), a.count > i + 1 else { return nil }
+        // Con los ajustes de la app instalada no se ensaya nada (T102): el 25-dic lo hizo una copia vieja de `verificar_app.sh`.
+        guard Bundle.main.bundleIdentifier == identificadorDePruebas else {
+            FileHandle.standardError.write(Data("guion: esta app comparte los ajustes con la instalada (\(Bundle.main.bundleIdentifier ?? "sin identificador")); empaquétala con CEDAR_PRUEBAS=1\n".utf8))
+            exit(3)
+        }
         let dir = URL(fileURLWithPath: a[i + 1])
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var ficheros: [URL] = []
@@ -61,6 +68,7 @@ final class Guion {
 
     func exige(_ c: Bool, _ m: String) { if !c { fallos.append(m) } }
     func paso(_ nombre: String, _ datos: [String: Any] = [:]) {
+        Guion.traza("paso \(nombre)")
         var d = datos
         d["paso"] = nombre
         pasos.append(d)
@@ -87,6 +95,9 @@ final class Guion {
         NSApp.postEvent(e, atStart: false)
         exige(await esperar(tope: 2) { um.groupingLevel == 0 } != nil, "el grupo de deshacer de «\(paso)» no se cerró")
     }
+    /// Espera a que la cola principal haga lo que ya tiene pedido. `finDeEvento` no lo hace si no hay un paso de deshacer abierto.
+    func turnoDeLaCola() async { await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } } }
+
     var undo: UndoManager? { modelo?.undoManager }
     private weak var modelo: Modelo?
 
@@ -113,7 +124,10 @@ final class Guion {
     func lienzo() -> LienzoVisor? {
         var pila: [NSView] = ventanaApp?.contentView.map { [$0] } ?? []
         while let v = pila.popLast() {
-            if let l = v as? LienzoVisor { return l }
+            if let l = v as? LienzoVisor {
+                SinMirar.zonas(l)
+                return l
+            }
             pila.append(contentsOf: v.subviews)
         }
         return nil
@@ -155,15 +169,18 @@ final class Guion {
         return out
     }
 
-    /// Los campos de texto editables de la hoja abierta, de arriba abajo (I13.3, E1).
-    private func camposHoja() -> [NSTextField] {
+    /// Los campos de texto editables de la hoja abierta, de arriba abajo (I13.3, E1) y, a la misma altura, de izquierda a derecha.
+    func camposHoja() -> [NSTextField] {
         controlesDe(ventanaApp?.attachedSheet).compactMap { $0 as? NSTextField }.filter(\.isEditable)
-            .sorted { $0.convert($0.bounds, to: nil).maxY > $1.convert($1.bounds, to: nil).maxY }
+            .sorted {
+                let a = $0.convert($0.bounds, to: nil), b = $1.convert($1.bounds, to: nil)
+                return abs(a.maxY - b.maxY) < 1 ? a.minX < b.minX : a.maxY > b.maxY
+            }
     }
 
     /// Escribe en un campo como el teclado: lo hace el primero de su ventana y escribe en su editor, en lugar de lo que
     /// tuviera. Así el texto pasa por el mismo camino que al teclear (el delegado del campo y el enlace de SwiftUI).
-    private func teclear(_ campo: NSTextField, _ texto: String) -> Bool {
+    func teclear(_ campo: NSTextField, _ texto: String) -> Bool {
         guard let w = campo.window, w.makeFirstResponder(campo), let ed = campo.currentEditor() as? NSTextView else { return false }
         ed.selectAll(nil)
         ed.insertText(texto, replacementRange: ed.selectedRange())
@@ -172,13 +189,13 @@ final class Guion {
 
     /// Pone al día un menú de la barra como al abrirlo: SwiftUI rellena y activa sus opciones cuando su delegado sabe que se
     /// abre, no con `update()` (medido el 18-dic: un submenú dinámico salía vacío y las opciones, con el estado de antes).
-    private func abrirMenu(_ m: NSMenu) {
+    func abrirMenu(_ m: NSMenu) {
         m.delegate?.menuNeedsUpdate?(m)
         m.delegate?.menuWillOpen?(m)
         m.update()
     }
 
-    private func cerrarMenu(_ m: NSMenu) { m.delegate?.menuDidClose?(m) }
+    func cerrarMenu(_ m: NSMenu) { m.delegate?.menuDidClose?(m) }
 
     /// Elige una opción de la barra de menús por su ruta de títulos («Foto», «Mover al carrete», «Rollo 1»), como el ratón:
     /// valida el menú (lo que haría abrirlo) y, si la opción está activa, la ejecuta. Devuelve si la ejecutó.
@@ -215,7 +232,7 @@ final class Guion {
     /// hace que SwiftUI cierre la hoja dentro del maquetado, y la animación de cierre vuelve a entrar en su ciclo de
     /// actualización: la app se cayó así dos veces en ~15 pasadas (18-dic, EXC_BAD_ACCESS bajo
     /// `AppKitDialogBridge.updateExistingAlert` → `NSSheetMoveHelper closeSheet`).
-    private func botonVale() -> NSButton? {
+    func botonVale() -> NSButton? {
         guard let h = ventanaApp?.attachedSheet else { return nil }
         let botones: [NSButton] = controlesDe(h).compactMap { $0 as? NSButton }
         return botones.first { $0.title == "Vale" }
@@ -256,7 +273,7 @@ final class Guion {
     }
 
     /// Los títulos del submenú de la barra de menús en esa ruta, con su marca (`✓` delante si está activado), en orden.
-    private func titulosEnMenus(_ ruta: [String]) -> [String] {
+    func titulosEnMenus(_ ruta: [String]) -> [String] {
         var menu = NSApp.mainMenu, abiertos: [NSMenu] = []
         defer { abiertos.reversed().forEach(cerrarMenu) }
         for titulo in ruta {
@@ -343,6 +360,13 @@ final class Guion {
 
     func ejecutar(_ m: Modelo) async {
         Guion.traza("guion: empieza")
+        _ = await esperar(tope: 10) { self.ventanaApp != nil }
+        if let w = ventanaApp {
+            // Siempre del mismo tamaño, y sin guardarlo en las preferencias de la app de verdad (25-dic: un ensayo cortado la dejó maximizada).
+            w.setFrameAutosaveName("guion")
+            if let p = w.screen?.visibleFrame { w.setFrame(NSRect(x: p.minX, y: p.minY, width: min(1186, p.width), height: p.height), display: true) }
+        }
+        SinMirar.poner()
         // El guion se declara trabajo de usuario mientras corre (I13.6, T036): con la pantalla bloqueada o la ventana tapada y
         // nadie usándola, macOS frena la app (App Nap), y lo que mide A8 deja de ser lo que ve quien arrastra un deslizador,
         // que tiene la ventana delante. Medido el 20-dic, cuatro corridas alternas con la pantalla bloqueada: con la
@@ -354,8 +378,22 @@ final class Guion {
         modelo = m
         let t0 = Date()
         defer { terminar(t0) }
+        // T043: si algo tapa la ventana, el informe dice cuándo y qué. No es un fallo por sí solo.
+        let vigia = VigiaVentana()
+        vigia.empieza()
+        defer {
+            vigia.acaba()
+            if !vigia.tapadas.isEmpty { paso("ventana_tapada_t043", ["veces": vigia.tapadas.count, "encima": vigia.tapadas]) }
+            if !vigia.detras.isEmpty {
+                paso("sin_primer_plano_t106", ["veces": vigia.detras.count, "delante": vigia.detras])
+                // Con otro programa delante no se da nada por ensayado, ni bien ni mal: hay que repetirlo.
+                if !fallos.isEmpty { fallos.insert("el ensayo no vale: \(vigia.detras.count) veces sin la app delante (\(vigia.detras[0])); repetirlo", at: 0) }
+            }
+        }
         exige(!ficheros.isEmpty, "el guion no recibió ficheros (--lista)")
         try? await Task.sleep(for: .milliseconds(600))
+        _ = await esperar(tope: 2) { NSApp.isActive }
+        vigia.miraElPrincipio()
         // T033 y T036: sin el estado de ventanas de macOS, que dejaba la app sin ventana y paraba un arrastre cada 20 s.
         exige(!UserDefaults.standard.bool(forKey: "ApplePersistence") && UserDefaults.standard.object(forKey: "ApplePersistence") != nil,
               "macOS vuelve a guardar el estado de las ventanas (ApplePersistence: \(UserDefaults.standard.object(forKey: "ApplePersistence") ?? "sin poner"))")
@@ -388,6 +426,7 @@ final class Guion {
         // Para depurar una sección sin el guion entero (T020, A8), o varias seguidas separadas por comas (lo que falla sólo
         // detrás de otra): verificar_app.sh no lo pone, y el informe queda incompleto.
         if let solas = ProcessInfo.processInfo.environment["CEDAR_GUION_SOLO"] {
+            let habia = Set(m.fotos.map(\.id))
             for solo in solas.split(separator: ",") {
             switch solo {
             case "t020":
@@ -410,13 +449,107 @@ final class Guion {
             case "t055": await muestraIgualT055(m)
             case "motas": await retocarDT085(m)
             case "tecnico": await tecnicoDT086(m)
+            case "mascaras":
+                await mascarasT069(m, digital: p3)
+                await manosT069(m, digital: p3)
+                await asasDeMascaraT069(m, digital: p3)
+                await pincelT069(m, digital: p3)
+                await rangosT069(m, digital: p3)
+            case "asas_mascara":
+                if m.revelado == nil { m.pasarARevelado02() }
+                _ = await esperar(tope: 5) { m.revelado != nil }
+                await finDeEvento("a 0.2")
+                await asasDeMascaraT069(m, digital: p3)
+            case "rangos": await rangosT069(m, digital: p3)
+            case "mascaras_a8":
+                await fluidezManosT069(m)
+                await fluidezPincelT069(m)
+                await fluidezRangosT069(m)
             case "camara": await camaraT059(m)
             case "t018": await verticalT018(m)
+            case "recorte":
+                if m.revelado == nil { m.pasarARevelado02() }
+                _ = await esperar(tope: 5) { m.revelado != nil }
+                await finDeEvento("a 0.2")
+                await herramientaRecorte(m, p3)
+                await geometriaG4(m, p3)
+            case "guiada":
+                if m.revelado == nil { m.pasarARevelado02() }
+                _ = await esperar(tope: 5) { m.revelado != nil }
+                await finDeEvento("a 0.2")
+                await lineasT034(m, p3)
+            case "asas":
+                if m.revelado == nil { m.pasarARevelado02() }
+                _ = await esperar(tope: 5) { m.revelado != nil }
+                await finDeEvento("a 0.2")
+                await ajusteSinTamano()
+                await asasConTecladoT030(m, p3)
+            case "carretes":
+                for f in [jpg, p3, neg] {
+                    await m.seleccionar(f.id)
+                    _ = await esperar(tope: 5) { m.seleccion == f.id && m.editada != nil }
+                    if m.revelado == nil { m.pasarARevelado02() }
+                    _ = await esperar(tope: 5) { m.revelado != nil }
+                    await finDeEvento("a 0.2")
+                }
+                if case let .proceso2(r) = m.documento, let bn = try? r.conMaterial("negative_bw") {
+                    m.confirmar(.proceso2(bn), desde: m.documento, nombre: "Material")
+                    await finDeEvento("material")
+                }
+                await seccionE4(m, p3: p3, jpg: jpg, neg: neg, lib: lib)
+                await seccionE5(m, p3: p3, jpg: jpg, neg: neg, lib: lib)
+            case "x7": await seccionX7(m, p3: p3, jpg: jpg, neg: neg, lib: lib)
+            case "a02":
+                for (f, v) in [(jpg, 0.1), (neg, 0.2), (p3, 0.5)] {
+                    await m.seleccionar(f.id)
+                    _ = await esperar(tope: 5) { m.seleccion == f.id && m.editada != nil }
+                    if m.revelado == nil { m.pasarARevelado02() }
+                    _ = await esperar(tope: 5) { m.revelado != nil }
+                    await finDeEvento("a 0.2")
+                    // Cada una con lo suyo guardado, como llegan en el guion entero.
+                    if case let .proceso2(r) = m.documento, let otra = try? r.fijando("light.exposure", v) {
+                        m.confirmar(.proceso2(otra), desde: m.documento, nombre: "Exposición")
+                        await finDeEvento("exposición")
+                    }
+                }
+                m.espacio = .studio
+                try? await Task.sleep(for: .milliseconds(500))
+                m.espacio = .darkroom
+            case "contactos": await conCopias(m, []) { _ in await hojaDeContactosT077(m) }
+            case "elegir": await conCopias(m, []) { _ in await elegirT078(m) }
+            case "quitar": await conCopias(m, []) { _ in await quitarT082(m) }
+            case "abriendo": await abriendoConCopias(m)
+            case "auto": await conCopias(m, []) { _ in await automaticoT079(m) }
+            case "guia": await conCopias(m, [("guia.jpg", "srgb_q90.jpg")]) { await guiaSobreLaFotoT095(m, $0) }
+            case "recetas": await conCopias(m, [("recetas1.jpg", "srgb_q90.jpg"), ("recetas2.tif", "p3_16.tif")]) { await recetasT026(m, $0) }
+            case "ajustes": await conCopias(m, [("ajustes1.jpg", "srgb_q90.jpg"), ("ajustes2.tif", "p3_16.tif")]) { await ajustesMascaraT071(m, $0) }
+            case "cuentagotas": await conCopias(m, []) { _ in await cuentagotasT095(m) }
+            case "curva": await conCopias(m, []) { _ in await curvaT080(m) }
+            case "color": await conCopias(m, []) { _ in await colorT081(m) }
+            case "secciones": await conCopias(m, []) { _ in await seccionesT083(m, p3) }
+            case "varias": await conCopias(m, []) { _ in await variasT085(m) }
+            case "leer": await conCopias(m, []) { _ in await leerT086(m) }
+            case "vistas": await vistasT088(m)
+            case "proceso": await procesoT094(m)
+            case "fotograma": await fotogramaT097(m)
+            case "discos": await discosT101(m)
+            case "conversion": await conversionT095(m)
+            case "copiar": await copiarFotoT095(m)
+            case "receta": await recetaDeLaFotoT098(m)
+            case "proporcion": await proporcionPropiaT099(m)
+            case "datos": await datosFotoT018(m)
+            case "ver": await verT088(m)
+            case "clic": await clicZoomT092(m)
+            case "comparar": await conCopias(m, []) { _ in await compararT087(m) }
+            case "historial": await conCopias(m, []) { _ in await historialT084(m) }
+            case "biblioteca": await bibliotecaSuelta(m)
+            case "azar": await azarT090(m)
             case "t046":
                 await flechasT046(m, digital: p3)
                 await proporcionesT049(m)
-            default: exige(false, "CEDAR_GUION_SOLO=\(solo): no es t020, a8, t037, b1, t041, t024, b4, b2, t046, t055, motas, tecnico, camara ni t018")
+            default: exige(false, "CEDAR_GUION_SOLO=\(solo): no es t020, a8, t037, b1, t041, t024, b4, b2, t046, t055, motas, tecnico, mascaras, camara, recorte, carretes, contactos, elegir, quitar, auto, curva, color, secciones, varias, leer, vistas, ver, comparar, historial, biblioteca ni t018")
             }
+            if solas.contains(",") { await comoEstaba(String(solo), m, habia: habia) }
             }
             return
         }
@@ -543,15 +676,33 @@ final class Guion {
         await seccionE6(m, p3: p3, jpg: jpg, neg: neg, lib: lib)
         await seccionX6(m, p3: p3, jpg: jpg, neg: neg, lib: lib)
         await seccionX8(m, p3: p3, jpg: jpg, neg: neg, lib: lib)
+        // Cada una deja la biblioteca como estaba: las de después cuentan con las tres fotos y con sus revelados.
+        for seccion: () async -> Void in [
+            { await self.hojaDeContactosT077(m) }, { await self.elegirT078(m) }, { await self.datosFotoT018(m) }, { await self.quitarT082(m) }, { await self.discosT101(m) }, { await self.copiarFotoT095(m) }, { await self.conversionT095(m) }, { await self.automaticoT079(m) }, { await self.cuentagotasT095(m) }, { await self.conCopias(m, [("guia.jpg", "srgb_q90.jpg")]) { await self.guiaSobreLaFotoT095(m, $0) } },
+            { await self.conCopias(m, [("ajustes1.jpg", "srgb_q90.jpg"), ("ajustes2.tif", "p3_16.tif")]) { await self.ajustesMascaraT071(m, $0) } },
+            { await self.conCopias(m, [("recetas1.jpg", "srgb_q90.jpg"), ("recetas2.tif", "p3_16.tif")]) { await self.recetasT026(m, $0) } },
+            { await self.curvaT080(m) }, { await self.colorT081(m) }, { await self.seccionesT083(m, p3) }, { await self.variasT085(m) },
+            { await self.leerT086(m) }, { await self.vistasT088(m) }, { await self.procesoT094(m) }, { await self.fotogramaT097(m) }, { await self.recetaDeLaFotoT098(m) }, { await self.proporcionPropiaT099(m) }, { await self.verT088(m) }, { await self.compararT087(m) },
+            { await self.historialT084(m) }, { await self.bibliotecaT090(m) }, { await self.clicZoomT092(m) }, { await self.abriendoConCopias(m) },
+        ] { await conCopias(m, []) { _ in await seccion() } }
         await seccionX7(m, p3: p3, jpg: jpg, neg: neg, lib: lib)
 
         await herramientaRecorte(m, p3)
         await geometriaG4(m, p3)
+        await lineasT034(m, p3)
         await fluidezA8(m)
         celdasSiguenAlDocumento(m, "tras A8")
+        await fluidezManosT069(m)
+        await fluidezPincelT069(m)
+        await fluidezRangosT069(m)
         await deslizadoresB4(m)
         await fluidezConLoteT037(m)
         await flechasT046(m, digital: p3)
+        await mascarasT069(m, digital: p3)
+        await manosT069(m, digital: p3)
+        await asasDeMascaraT069(m, digital: p3)
+        await pincelT069(m, digital: p3)
+        await rangosT069(m, digital: p3)
         await proporcionesT049(m)
         await cambioDeFotoT020(m, p3: p3, neg: neg)
         await colaDeAvisosT024(m)
@@ -724,13 +875,15 @@ final class Guion {
             m.cuentagotasBase = true
             exige(await esperar(tope: 2) { self.lienzo()?.cuentagotas != nil } != nil, "con el cuentagotas activo, el visor no lo sabe")
             // Un punto sin simetría (ni x ni y en el centro, y la foto cambia en las dos direcciones): un eje invertido o
-            // cambiado elegiría otro color.
-            let pulsado = clicEnVisor(0.3, 0.25) { !m.cuentagotasBase }
+            // cambiado elegiría otro color. Y en el centro de un píxel del escaneo (384 × 256): en 0,25, la frontera entre dos, el
+            // redondeo del clic elegía uno u otro según dónde cayera la ventana (25-dic, una corrida de cada tres).
+            let (x, y) = (115.5 / 384, 64.5 / 256)
+            let pulsado = clicEnVisor(x, y) { !m.cuentagotasBase }
             exige(pulsado == nil, "no se pudo pulsar en el visor: \(pulsado ?? "")")
             let elegida = await esperar { m.revelado?.eleccionesNegativo?.base != nil } != nil
             exige(elegida, "el clic del cuentagotas no eligió la base (aviso: \(m.aviso ?? "-"))")
             await finDeEvento("base")
-            let delMotor = conTono.flatMap { try? ses.elegirBase($0, x: 0.3, y: 0.25) }
+            let delMotor = conTono.flatMap { try? ses.elegirBase($0, x: x, y: y) }
             let igual = delMotor != nil && m.revelado == delMotor
             exige(igual, "la base del clic no es la que da el motor en ese punto del visor")
             exige(!m.cuentagotasBase && self.lienzo()?.cuentagotas == nil, "el cuentagotas sigue activo tras elegir")
@@ -792,7 +945,11 @@ final class Guion {
             paso("antes_02", ["igual_al_revelado_por_defecto": igual, "sigue_a_la_interpretacion": cambia])
 
             // I13.2, D2: la marca de recorte (`J`) en 0.2 es la del motor (el mapa de lo no capturado), bit a bit, y no avisa.
-            let docM = m.documento
+            // Con los blancos arriba: desde el proceso 28 la exposición sola ya no recorta (T094).
+            let sinBlancos = m.documento
+            let docM = (try? m.revelado?.fijando("light.whites", 100)).flatMap { $0 }.map { Documento.proceso2($0) } ?? sinBlancos
+            m.confirmar(docM, desde: sinBlancos, nombre: "guion: los blancos arriba")
+            await finDeEvento("los blancos arriba, para la marca")
             let conMarca = await m.revelarAparte(docM, marcaRecorte: true), sinMarca = await m.revelarAparte(docM)
             exige(conMarca != nil && bytes(conMarca) != bytes(sinMarca), "la marca de 0.2 del motor no marca nada en el negativo")
             await cerrarAviso(m)
@@ -802,6 +959,9 @@ final class Guion {
             await capturar("13_marca_02")
             m.marcaRecorte = false
             exige(await esperar { bytes(m.editada) == bytes(sinMarca) } != nil, "quitar la marca no vuelve a la vista sin ella")
+            m.undoManager?.undo()
+            exige(await esperar { m.documento == sinBlancos } != nil, "los blancos de la marca no se deshacen")
+            await finDeEvento("los blancos, deshechos")
             await miniaturasAlDia("marca_02", m)
             paso("marca_02", ["igual_al_motor": marcada])
         } else { exige(false, "el negativo sin documento de 0.2, sin revelado de referencia o sin exposición") }
@@ -850,7 +1010,7 @@ final class Guion {
             let tConversion = Date()
             let materialCopiado = m.revelado?.material ?? "-"
             m.copiarAjustes()
-            m.gruposElegidos = ["negative", "light"]
+            m.gruposElegidos = ["convertNegative", "light"]
             m.copiarGrupos()
             await m.seleccionar(p3.id)
             await cerrarAviso(m)
@@ -1228,6 +1388,43 @@ final class Guion {
             try? await Task.sleep(for: .milliseconds(800))  // sólo para la imagen; no juzga nada
             await capturar("20_carrete")
 
+            // DT105: deshacer lo que separó una foto de su carrete la devuelve, y rehacerlo la separa: la activa y una sincronizada.
+            let (nSigue, jSigue, gruposDeAntes) = (doc(neg.id), doc(jpg.id), m.gruposElegidos)
+            let tono3 = await cambiarTono(Modelo.tonos.first(where: { $0.id != "" })?.id)
+            let nAparte = doc(neg.id)
+            exige(tono3.hasPrefix("ok") && !m.activaSigueCarrete && nAparte != nSigue, "el tercer tono: \(tono3)")
+            await cerrarAviso(m)
+            m.undoManager?.undo()
+            await finDeEvento("deshacer el tono E4")
+            exige(m.activaSigueCarrete && m.siguen[neg.id] == true && doc(neg.id) == nSigue && m.aviso == nil,
+                  "deshacer el tono: sigue \(m.activaSigueCarrete), documento de antes \(doc(neg.id) == nSigue), aviso \(m.aviso ?? "-")")
+            m.undoManager?.redo()
+            await finDeEvento("rehacer el tono E4")
+            exige(!m.activaSigueCarrete && doc(neg.id) == nAparte, "rehacer el tono no la separa otra vez")
+            await cerrarAviso(m)
+            (m.elegidas, m.gruposElegidos, m.ultimaSincronizacion) = ([neg.id, jpg.id], ["convertNegative", "negativeMeasurement"], nil)
+            m.sincronizar()
+            await finDeEvento("sincronizar la conversión en una que sigue")
+            let jAparte = doc(jpg.id)
+            exige(m.ultimaSincronizacion?.excepciones == [jpg.nombre] && m.ultimaSincronizacion?.fallos == [] && m.siguen[jpg.id] == false
+                  && partes(jAparte).i == partes(nAparte).i && (m.aviso ?? "").contains("ahora tienen la suya: \(jpg.nombre)"),
+                  "sincronizar en una que sigue: \(String(describing: m.ultimaSincronizacion)), aviso \(m.aviso ?? "-")")
+            await cerrarAviso(m)
+            for vuelta in 1...2 {
+                m.undoManager?.undo()
+                await finDeEvento("deshacer la conversión sincronizada")
+                exige(m.siguen[jpg.id] == true && doc(jpg.id) == jSigue && m.aviso == nil, "deshacer (\(vuelta)) no devuelve la jpg a su carrete")
+                guard vuelta == 1 else { break }
+                m.undoManager?.redo()
+                await finDeEvento("rehacer la conversión sincronizada")
+                exige(m.siguen[jpg.id] == false && doc(jpg.id) == jAparte, "rehacer no la separa otra vez")
+                await cerrarAviso(m)
+            }
+            m.undoManager?.undo()
+            await finDeEvento("deshacer otra vez el tono E4")
+            exige(m.activaSigueCarrete && doc(neg.id) == nSigue, "deshacer otra vez el tono no la devuelve")
+            m.gruposElegidos = gruposDeAntes
+
             await m.pulsar(jpg.id, [])
             let jAntes = doc(jpg.id)
             let hecha = await elegir(excepcion)
@@ -1583,6 +1780,10 @@ final class Guion {
             _ = await esperar(tope: 3) { m.hojaExportar?.campos.tamano?.valor == 150 }
             exige(sinGuardar && m.hojaExportar?.cambiada == true, "el lado largo a 150 sin guardar: \(sinGuardar), \(String(describing: m.hojaExportar?.campos.tamano))")
 
+            // Los blancos y negros en gris (T012), sin guardar: del negativo sale un canal, y de las otras dos, tres.
+            let grisAppKit = pulsar("Los blancos y negros, en gris", en: ventanaApp?.attachedSheet) { m.hojaExportar?.campos.gris = true }
+            exige(await esperar(tope: 3) { m.hojaExportar?.campos.gris == true } != nil, "la casilla del gris (por AppKit \(grisAppKit)) no llega a la receta")
+
             // Exportar las tres a una carpeta (el panel de carpetas de macOS no se conduce: se le da la carpeta al modelo).
             let carpeta = dir.appendingPathComponent("x6")
             try? FileManager.default.removeItem(at: carpeta)
@@ -1601,16 +1802,18 @@ final class Guion {
                 let perfil = pr[kCGImagePropertyProfileName] as? String
                 leidos.append(["nombre": (r.path as NSString).lastPathComponent, "tipo": CGImageSourceGetType(src) as String? ?? "-",
                                "lado": max(w, h), "metadatos": exif == !informados.isEmpty ? "como el informe" : "distintos del informe: \(informados.sorted()), EXIF \(exif)",
-                               "perfil": perfil ?? "-",
+                               "perfil": perfil ?? "-", "modelo": pr[kCGImagePropertyColorModel] as? String ?? "-",
                                "original": (fotos3[k].nombre as NSString).deletingPathExtension])
             }
             let bien = leidos.count == 3 && leidos.allSatisfy {
                 $0["tipo"] as? String == "public.jpeg" && $0["lado"] as? Int == 150 && $0["metadatos"] as? String == "como el informe"
-                    && ($0["perfil"] as? String ?? "").contains("sRGB") && $0["nombre"] as? String == "\($0["original"] ?? "").jpg"
+                    && ($0["perfil"] as? String ?? "").contains("sRGB") && $0["modelo"] as? String == ($0["original"] as? String == "negativo_bn_16" ? "Gray" : "RGB")
+                    && $0["nombre"] as? String == "\($0["original"] ?? "").jpg"
             }
             exige(bien && inf?.cancelado == false, "las tres exportadas, leídas del disco: \(leidos)")
             exige(fotos3.map { try? Data(contentsOf: URL(fileURLWithPath: $0.path)) } == huellas, "un original cambió al exportar")
-            exige(m.ultimaRecetaExportacion == "Guion X6 bis" && m.ultimaCarpetaExportacion == carpeta, "la hoja no recuerda receta y carpeta")
+            exige(m.exportacionRecordada?.receta == "Guion X6 bis" && m.exportacionRecordada?.carpeta == carpeta.path, "la hoja no recuerda receta y carpeta")
+            await comoLaUltimaVez(m, carpeta: carpeta, exportados: inf, archivo: archivo)
 
             // Borrar la receta propia: se abre otra vez (vuelve a la última usada) y se borra por su botón.
             _ = await esperar(tope: 5) { self.ventanaApp?.attachedSheet == nil && self.activaEnMenus([archivo, "Exportar…"]) == true }
@@ -1636,7 +1839,7 @@ final class Guion {
             _ = await esperar(tope: 5) { m.hojaExportar != nil && recetaPop(m.hojaExportar?.receta.nombre ?? "-") != nil }
             let derechosPop = recetaPop(m.hojaExportar?.receta.nombre ?? "-").map { ElectorMenu($0, "Guion X6 derechos").abrirYElegir() } ?? false
             _ = await esperar(tope: 3) { m.hojaExportar?.receta.nombre == "Guion X6 derechos" }
-            exige(derechosPop && m.hojaExportar?.campos.derechos != nil, "la receta con derechos por el desplegable: \(derechosPop), \(m.hojaExportar?.receta.nombre ?? "-")")
+            exige(derechosPop && m.hojaExportar?.campos.derechos.hay == true, "la receta con derechos por el desplegable: \(derechosPop), \(m.hojaExportar?.receta.nombre ?? "-")")
 
             // T019: con la hoja abierta, teclear en el nombre no dispara los atajos sin modificador del visor (`\`, `y`, `j`, ← y
             // →). Con eventos de teclado de verdad (`NSApp.sendEvent`), no insertando el texto; y el control, fuera de la hoja.
@@ -1862,7 +2065,7 @@ final class Guion {
             await m.pulsar(p3.id, [])
             let doc = { (id: Int64) in (try? lib?.documento(foto: id)) ?? nil }
             let antesP3 = doc(p3.id), antesJ = doc(jpg.id), antesN = doc(neg.id)
-            let grupos = ["light", "color", "negative"]
+            let grupos = ["light", "color", "convertNegative"]
             var espJ: Documento?, espN: Documento?, sinConvJ = false, sinConvN = false
             if case let .proceso2(o)? = antesP3, case let .proceso2(dj)? = antesJ, case let .proceso2(dn)? = antesN,
                let rj = try? dj.pegando(o, grupos: grupos), let rn = try? dn.pegando(o, grupos: grupos) {
@@ -1903,7 +2106,7 @@ final class Guion {
             _ = pulsar("Guardar", en: ventanaApp?.attachedSheet) { m.guardarRecetaRevelado() }
             _ = await esperar(tope: 3) { m.errorReceta != nil }
             let repetida = m.errorReceta ?? "-"
-            exige(otraVez && repetida.contains("ya hay una receta") && ventanaApp?.attachedSheet != nil
+            exige(otraVez && repetida == "Ya hay una receta «Guion X7»" && ventanaApp?.attachedSheet != nil
                   && m.recetasRevelado.filter { $0.nombre == "Guion X7" }.count == 1,
                   "un nombre repetido: \(repetida), hoja \(ventanaApp?.attachedSheet != nil)")
             _ = pulsar("Cancelar", en: ventanaApp?.attachedSheet) { m.cerrarHojaGrupos() }
@@ -2074,7 +2277,7 @@ final class Guion {
                   "«\(edicion) ▸ Recetas de revelado…»: \(hojaPorMenu), elegida \(m.hojaRecetas?.elegida ?? -1)")
             await capturar("26_recetas_revelado")
             if !(await teclearNombre("Guion X7 bis") { m.hojaRecetas?.nombre }) { m.hojaRecetas?.nombre = "Guion X7 bis" }
-            let renombrarAppKit = pulsar("Renombrar", en: ventanaApp?.attachedSheet) { m.renombrarRecetaRevelado() }
+            let renombrarAppKit = pulsar("Guardar", en: ventanaApp?.attachedSheet) { m.guardarHojaReceta() }
             _ = await esperar(tope: 3) { m.recetasRevelado.contains { $0.nombre == "Guion X7 bis" } }
             let tras = ((try? lib?.recetasRevelado()) ?? nil) ?? []
             exige(tras.map(\.nombre).sorted() == (recetas0 + ["Guion X7 bis"]).sorted() && tras.first { $0.nombre == "Guion X7 bis" }?.id == receta?.id
@@ -2121,14 +2324,30 @@ final class Guion {
     /// Una tecla de verdad, bajada y subida, por `NSApp.sendEvent`: pasa por los atajos del menú y por el campo que tenga el
     /// foco, como una pulsación (T019). `teclear` no sirve para esto: inserta el texto sin eventos.
     func tecla(_ c: String, _ codigo: UInt16, _ w: NSWindow, _ flags: NSEvent.ModifierFlags = []) {
+        // Con mayúsculas, la letra suelta va en minúscula: con «T» y «T», AppKit no reconoce ⇧T en un suceso fabricado; en el que manda
+        // el teclado, sí (24-dic, medido con uno hecho por el sistema).
         for tipo in [NSEvent.EventType.keyDown, .keyUp] {
             if let e = NSEvent.keyEvent(with: tipo, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
-                                        windowNumber: w.windowNumber, context: nil, characters: c, charactersIgnoringModifiers: c,
+                                        windowNumber: w.windowNumber, context: nil, characters: c, charactersIgnoringModifiers: c.lowercased(),
                                         isARepeat: false, keyCode: codigo) { NSApp.sendEvent(e) }
         }
     }
 
     func bytes(_ i: CGImage?) -> Data? { i?.dataProvider?.data as Data? }
+
+    /// De qué revelado de la foto es una miniatura que no es la suya: el paso de su historial que la da, para no buscarlo a ciegas.
+    private func deQuienEs(_ img: CGImage?, _ f: Foto, _ lib: BibliotecaMotor, _ s: SesionMotor) -> String {
+        guard let img else { return "ninguna" }
+        for v in (try? lib.versiones(foto: f.id)) ?? [] {
+            for p in ((try? lib.historial(version: v.id)) ?? []).reversed() {
+                if let d = try? lib.documentoDelPaso(version: v.id, p.seq), let r = try? s.revelar(d, ladoMayor: 320), (diferenciaMaxima(img, r) ?? 255) <= 1 {
+                    return "la del paso \(p.seq) («\(p.name)»\(p.current ? ", el puesto" : "")) de «\(v.name)»"
+                }
+            }
+        }
+        if let i = try? lib.documentoInicial(foto: f.id), let r = try? s.revelar(Documento.proceso2(i), ladoMayor: 320), (diferenciaMaxima(img, r) ?? 255) <= 1 { return "la de la foto sin tocar" }
+        return "de \(img.width) × \(img.height), que no da ningún paso suyo"
+    }
 
     /// E6: la miniatura de cada foto es el revelado de su documento guardado, a ≤ 1 nivel de 8 bits. La referencia se revela
     /// aparte, con una sesión nueva y el documento leído de la biblioteca (no del modelo); la miniatura se rehace en segundo
@@ -2148,7 +2367,7 @@ final class Guion {
             comparadas += 1
             var dif: Int?
             _ = await esperar(tope: miniaturasFalladas ? 0.2 : tope) { dif = self.diferenciaMaxima(m.miniaturas[f.id], ref); return (dif ?? 255) <= 1 }
-            if (dif ?? 255) > 1 { malas.append("\(f.nombre): \(dif.map { "\($0) niveles" } ?? "otro tamaño")") }
+            if (dif ?? 255) > 1 { malas.append("\(f.nombre): \(dif.map { "\($0) niveles" } ?? "otro tamaño"), y es \(self.deQuienEs(m.miniaturas[f.id], f, lib, s))") }
         }
         if exigir {
             if !malas.isEmpty { miniaturasFalladas = true }

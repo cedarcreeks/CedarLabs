@@ -817,6 +817,248 @@ fn recorte() -> Value {
     })
 }
 
+/// Una forma de máscara al azar para `mask.add` y `mask.addComponent` (las cinco que se dibujan a mano), a menudo con
+/// parámetros que faltan (toman el valor de Lightcraft) y alguna que no existe.
+fn forma_mascara(r: &mut Sorteo) -> Value {
+    let q = |v: f64| (v * 1e4).round() / 1e4;
+    let mut p = match r.entre(11) {
+        0 | 1 => json!({"kind": "linear", "start": [r.coord(), r.coord()], "end": [r.coord(), r.coord()]}),
+        2 => json!({"kind": "linear"}),
+        3 | 4 => {
+            json!({"kind": "radial", "center": [r.coord(), r.coord()], "rx": q(r.unif(0.0, 0.6)), "ry": q(r.unif(0.0, 0.6)),
+            "angle": r.angulo(), "feather": q(r.unif(-5.0, 110.0)), "invert": r.entre(2) == 0})
+        }
+        5 => json!({"kind": "radial", "center": "medio"}),
+        6 => json!({"kind": "brush"}),
+        7 => {
+            json!({"kind": "luminanceRange", "lo": q(r.unif(-0.2, 1.2)), "hi": q(r.unif(-0.2, 1.2)), "loFeather": q(r.unif(0.0, 0.5)),
+            "hiFeather": q(r.unif(0.0, 0.5))})
+        }
+        8 => {
+            let n = if r.entre(15) == 0 { 70 } else { r.entre(4) };
+            let m: Vec<Value> =
+                (0..n).map(|_| json!([q(r.unif(0.0, 1.0)), q(r.unif(-0.3, 0.3)), q(r.unif(-0.3, 0.3))])).collect();
+            json!({"kind": "colorRange", "samples": m, "refine": q(r.unif(0.0, 100.0))})
+        }
+        9 => json!({}),
+        _ => json!({"kind": "triangulo"}),
+    };
+    if r.entre(5) == 0 {
+        p["name"] = json!("Cielo");
+    }
+    p
+}
+
+/// La forma entera de `mask.update`, como la escribe el documento (o rota).
+fn forma_entera(r: &mut Sorteo) -> Value {
+    let q = |v: f64| (v * 1e4).round() / 1e4;
+    let mut pt = || json!({"x": r.coord(), "y": r.coord()});
+    let (a, b) = (pt(), pt());
+    match r.entre(7) {
+        0 | 1 => json!({"kind": "linear", "start": a, "end": b}),
+        2 | 3 => {
+            json!({"kind": "radial", "center": a, "rx": q(r.unif(0.0, 0.6)), "ry": q(r.unif(0.0, 0.6)), "angle": r.angulo(),
+            "feather": 50.0, "invert": false})
+        }
+        4 => {
+            json!({"kind": "luminanceRange", "lo": 0.2, "hi": q(r.unif(0.2, 1.0)), "lo_feather": 0.1, "hi_feather": 0.1})
+        }
+        5 => json!({"kind": "brush", "strokes": [{"points": [a, b], "size": 0.05, "erase": true}]}),
+        _ => json!({"kind": "radial", "center": a}),
+    }
+}
+
+/// Una orden de máscaras al azar (T069, M1), con parámetros buenos y malos; `hay`, los números de las máscaras de la foto
+/// (sin ellos, casi todas las órdenes serían un «no hay esa máscara» y la tabla juzgaría poco).
+fn orden_mascara(r: &mut Sorteo, hay: &[u32]) -> (&'static str, Value) {
+    let una = |r: &mut Sorteo| {
+        if hay.is_empty() || r.entre(8) == 0 { json!(r.entre(6)) } else { json!(hay[r.entre(hay.len())]) }
+    };
+    let q = |v: f64| (v * 1e4).round() / 1e4;
+    let (orden, mut p) = match r.entre(26) {
+        0..=3 => ("mask.add", forma_mascara(r)),
+        4 | 5 => {
+            let mut p = forma_mascara(r);
+            match r.entre(5) {
+                0 => {}
+                1 => p["op"] = json!("xor"),
+                n => p["op"] = json!(["add", "subtract", "intersect"][n - 2]),
+            }
+            if r.entre(3) == 0 {
+                p["invert"] = json!(true);
+            }
+            ("mask.addComponent", p)
+        }
+        6..=9 => {
+            let n = r.entre(5);
+            let mut p = json!({"points": (0..n).map(|_| json!([r.coord(), r.coord()])).collect::<Vec<_>>()});
+            for (k, a, b) in
+                [("size", 0.0, 0.2), ("feather", -5.0, 110.0), ("flow", 0.0, 100.0), ("density", 0.0, 100.0)]
+            {
+                if r.entre(2) == 0 {
+                    p[k] = json!(q(r.unif(a, b)));
+                }
+            }
+            // `connect` parte la recta en hasta 64 trozos: pocas, que la tabla no pese
+            for (k, de) in [("erase", 3), ("autoMask", 3), ("connect", 5), ("continue", 3)] {
+                if r.entre(de) == 0 {
+                    p[k] = json!(true);
+                }
+            }
+            match r.entre(9) {
+                0 | 4 | 5 => p["pressure"] = json!((0..n).map(|_| q(r.unif(-0.2, 1.2))).collect::<Vec<_>>()),
+                1 => p["pressure"] = json!([0.5]),
+                2 if r.entre(3) == 0 => p["pressure"] = json!(["fuerte"]),
+                3 if r.entre(3) == 0 => p = json!({}),
+                _ => {}
+            }
+            ("mask.brushStroke", p)
+        }
+        10 | 11 => {
+            let mut p = json!({"shape": forma_entera(r)});
+            if r.entre(2) == 0 {
+                p["component"] = json!([0, 0, 0, 1, 2][r.entre(5)]);
+            }
+            ("mask.update", p)
+        }
+        12 => ("mask.refine", json!({"value": q(r.unif(-20.0, 130.0))})),
+        13..=15 => {
+            const LOCALES: [&str; 21] = [
+                "exposure",
+                "contrast",
+                "highlights",
+                "shadows",
+                "whites",
+                "blacks",
+                "temp",
+                "tint",
+                "texture",
+                "clarity",
+                "dehaze",
+                "hue",
+                "saturation",
+                "sharpness",
+                "noise",
+                "moire",
+                "defringe",
+                "color_hue",
+                "color_sat",
+                "amount",
+                "lens_blur",
+            ];
+            let mut v = json!({});
+            for _ in 0..1 + r.entre(3) {
+                v[LOCALES[r.entre(21)]] = json!(q(r.unif(-250.0, 400.0)));
+            }
+            match r.entre(8) {
+                0 => ("mask.adjust", json!({"values": {"exposure": "mucha"}})),
+                1 if r.entre(2) == 0 => ("mask.adjust", json!({})),
+                _ => ("mask.adjust", json!({"values": v})),
+            }
+        }
+        16 => ("mask.select", json!({"id": if r.entre(8) == 0 { Value::Null } else { una(r) }})),
+        17 => ("mask.delete", json!({})),
+        18 if r.entre(2) == 0 => ("mask.deleteAll", json!({})),
+        18 | 19 => ("mask.rename", if r.entre(4) == 0 { json!({}) } else { json!({"name": "  Cara "}) }),
+        20 => ("mask.invert", json!({})),
+        21 => ("mask.visible", if r.entre(2) == 0 { json!({}) } else { json!({"visible": r.entre(2) == 0}) }),
+        22 => ("mask.duplicate", if r.entre(2) == 0 { json!({}) } else { json!({"invert": true}) }),
+        23 | 24 => {
+            let mut p = json!({"component": ([0, 0, 0, 1, 2][r.entre(5)]), "action": (["invert", "duplicate", "delete", "rename", "op", "borrar"][r.entre(6)])});
+            if r.entre(2) == 0 {
+                p["name"] = json!(["  ", " Nariz "][r.entre(2)]);
+            }
+            if r.entre(3) > 0 {
+                p["op"] = json!(["add", "subtract", "intersect", "xor"][if r.entre(8) == 0 { 3 } else { r.entre(3) }]);
+            }
+            if r.entre(12) == 0 {
+                p["component"] = Value::Null;
+            }
+            ("mask.component", p)
+        }
+        _ => (
+            "mask.move",
+            [json!({"to": r.entre(5)}), json!({"delta": r.entre(5) as i64 - 2}), json!({})][r.entre(3)].clone(),
+        ),
+    };
+    // a veces, la máscara por su número (también una que no está, o un número roto) en vez de la elegida
+    if orden != "mask.select" && orden != "mask.add" && orden != "mask.deleteAll" && r.entre(4) == 0 {
+        p["id"] = match r.entre(12) {
+            0 => json!(-1),
+            1 => json!("una"),
+            2 => Value::Null,
+            _ => una(r),
+        };
+    }
+    (orden, p)
+}
+
+/// Lo que se compara tras una orden de máscaras: ellas, la elegida, el foco del desenfoque (que sigue a la suya) y el recorte.
+fn estado_mascaras(d: &lightcraft_develop::DevelopSettings, activa: Option<u32>) -> Value {
+    json!({"masks": d.masks, "activa": activa, "foco": d.lens_blur.focus_mask, "crop": d.crop})
+}
+
+/// Las máscaras (T069, M1): secuencias de órdenes `mask.*` en una `Session` de Lightcraft, y su estado tras cada una.
+fn mascaras() -> Value {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let lineal = |id: u32, sobre: bool| {
+        json!({"id": id, "name": format!("Mask {id}"), "on_photo": sobre, "adjust": {"exposure": 0.5},
+            "components": [{"shape": {"kind": "linear", "start": {"x": 0.1, "y": 0.2}, "end": {"x": 0.6, "y": 0.9}}}]})
+    };
+    let iniciales = [
+        json!({}),
+        json!({"orientation": "Rotate90", "crop": {"flip_h": true}}),
+        json!({"geometry": {"vertical": 15.0}, "masks": [lineal(1, false), lineal(4, true)], "lens_blur": {"focus_mask": 4}}),
+        json!({"geometry": {"constrain_crop": true, "rotate": 7.5}, "masks": [lineal(2, true), lineal(u32::MAX, true)]}),
+        // el foco del desenfoque, en una máscara que ya no está y cuyo número se llevará la siguiente
+        json!({"masks": [lineal(4, true)], "lens_blur": {"focus_mask": 5}}),
+    ];
+    let mut r = Sorteo(0x5eed_cedf_4a5c_0069);
+    let mut casos = Vec::new();
+    for (ancho, alto) in [(3000u32, 2000u32), (2000, 3000), (4000, 4000)] {
+        for inicial in &iniciales {
+            for _ in 0..36 {
+                let mut s = lightcraft_engine::Session::new();
+                let id = s.catalog.alloc_photo_id();
+                let p = Photo::new(id, Source::Demo { scene: 0 }, "LC.JPG", "JPEG", ancho, alto, "2026-12-23T00:00:00");
+                s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).expect("foto");
+                s.selection = lightcraft_engine::Selection::single(id);
+                let d: lightcraft_develop::DevelopSettings = serde_json::from_value(inicial.clone()).expect("inicial");
+                s.set_develop(id, d, "Inicial").expect("inicial");
+                let estado0 = estado_mascaras(&s.develop_of(id).expect("revelado"), s.active_mask);
+                let (mut pasos, mut previo) = (Vec::new(), estado0.clone());
+                for _ in 0..2 + r.entre(9) {
+                    let hay: Vec<u32> = s.develop_of(id).expect("revelado").masks.iter().map(|m| m.id).collect();
+                    // con la foto sin máscaras, casi siempre se empieza por crear una
+                    let (orden, p) = if hay.is_empty() && r.entre(4) > 0 {
+                        ("mask.add", forma_mascara(&mut r))
+                    } else {
+                        orden_mascara(&mut r, &hay)
+                    };
+                    let p: Value = serde_json::from_str(&p.to_string()).expect("json");
+                    let error = s.execute(orden, &p).is_err();
+                    let estado = estado_mascaras(&s.develop_of(id).expect("revelado"), s.active_mask);
+                    let mut paso = json!({"orden": orden, "params": p, "error": error});
+                    // sin `estado`: sigue el de antes (la mitad de la tabla sería repetida)
+                    if estado != previo {
+                        paso["estado"] = estado.clone();
+                        previo = estado;
+                    }
+                    pasos.push(paso);
+                }
+                casos.push(
+                    json!({"ancho": ancho, "alto": alto, "inicial": inicial, "estado0": estado0, "pasos": pasos}),
+                );
+            }
+        }
+    }
+    json!({
+        "lightcraft": "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023",
+        "generador": "engine/herramientas/oraculo_lightcraft mascaras",
+        "casos": casos,
+    })
+}
+
 /// Una orden de los deslizadores de «Geometría» y «Óptica» (G4, T034): un `develop.set` dentro de su rango, encender o
 /// apagar «Restringir al recorte» (`develop.merge`), o una orden de recorte que lo pone a prueba.
 fn orden_deslizador(r: &mut Sorteo) -> (&'static str, Value) {
@@ -850,6 +1092,41 @@ fn orden_deslizador(r: &mut Sorteo) -> (&'static str, Value) {
 /// G4: los deslizadores de «Geometría» y «Restringir al recorte» en su `Session` (sin píxeles): secuencias de órdenes y
 /// el recorte y la geometría tras cada una, para juzgar que en CedarLabs pasan por lo mismo que su `set_develop`.
 fn deslizadores() -> Vec<Value> {
+    secuencias(0x5eed_cedf_1a85_0004, orden_deslizador)
+}
+
+/// T034: la perspectiva guiada (`geometry.guides`), con líneas de más, añadidas, repetidas y mal escritas, mezclada con lo
+/// que ya tiene su oráculo.
+fn orden_guiada(r: &mut Sorteo) -> (&'static str, Value) {
+    if r.entre(3) == 0 {
+        return orden_deslizador(r);
+    }
+    let q = |v: f64| (v * 1e4).round() / 1e4;
+    let lineas: Vec<Value> = (0..r.entre(6))
+        .map(|_| {
+            let (x, y) = (r.unif(-0.1, 1.1), r.unif(-0.1, 1.1));
+            match r.entre(12) {
+                0 => json!([q(x), q(y), 0.5]),
+                1 => json!([q(x), "arriba", 0.5, 0.5]),
+                2 => json!(null),
+                3 => json!([q(x), q(y), q(x), q(y)]),
+                // casi vertical, casi horizontal o cualquiera
+                4..=7 => json!([q(x), q(y), q(x + r.unif(-0.1, 0.1)), q(y + r.unif(0.2, 0.7))]),
+                8 | 9 => json!([q(x), q(y), q(x + r.unif(0.2, 0.7)), q(y + r.unif(-0.1, 0.1))]),
+                _ => json!([q(x), q(y), q(r.unif(0.0, 1.0)), q(r.unif(0.0, 1.0))]),
+            }
+        })
+        .collect();
+    let p = match r.entre(8) {
+        0 => json!({"guides": lineas}),
+        1 => json!({"guides": lineas, "add": "sí"}),
+        2 => json!({"add": true}),
+        n => json!({"guides": lineas, "add": n % 2 == 1}),
+    };
+    ("geometry.guides", p)
+}
+
+fn secuencias(semilla: u64, orden: fn(&mut Sorteo) -> (&'static str, Value)) -> Vec<Value> {
     use lightcraft_catalog::{Op, Photo, Source};
     let tamaños = [(3000u32, 2000u32), (2000, 3000), (1200, 1801)];
     let iniciales = [
@@ -858,7 +1135,7 @@ fn deslizadores() -> Vec<Value> {
         json!({"crop": {"geometry": {"rect": {"x0": 0.1, "y0": 0.15, "x1": 0.7, "y1": 0.8}, "angle": 12.5}}}),
         json!({"geometry": {"constrain_crop": true, "vertical": 20.0}}),
     ];
-    let mut r = Sorteo(0x5eed_cedf_1a85_0004);
+    let mut r = Sorteo(semilla);
     let mut casos = Vec::new();
     for (ancho, alto) in tamaños {
         for inicial in &iniciales {
@@ -873,7 +1150,7 @@ fn deslizadores() -> Vec<Value> {
                 let estado0 = estado_recorte(&s.develop_of(id).expect("revelado"));
                 let mut pasos = Vec::new();
                 for _ in 0..2 + r.entre(6) {
-                    let (orden, p) = orden_deslizador(&mut r);
+                    let (orden, p) = orden(&mut r);
                     let p: Value = serde_json::from_str(&p.to_string()).expect("json");
                     let error = s.execute(orden, &p).is_err();
                     let estado = estado_recorte(&s.develop_of(id).expect("revelado"));
@@ -1011,6 +1288,421 @@ fn geometria(carpeta: &str) -> Value {
     })
 }
 
+/// Una orden de la curva de puntos al azar (T080), con parámetros buenos y malos.
+fn orden_curva(r: &mut Sorteo) -> (&'static str, Value) {
+    let q = |v: f64| (v * 1e4).round() / 1e4;
+    let canal = |r: &mut Sorteo| ["master", "rgb", "red", "green", "blue"][r.entre(5)];
+    match r.entre(12) {
+        0..=5 => {
+            let n = r.entre(7);
+            // el cuadro, y un poco fuera de él; sin entradas repetidas, que no es lo que se compara
+            let puntos: Vec<Value> = (0..n).map(|_| json!([q(r.unif(-0.1, 1.1)), q(r.unif(-0.1, 1.1))])).collect();
+            let mut p = json!({"channel": canal(r), "points": puntos});
+            match r.entre(14) {
+                0 => p["channel"] = json!("alfa"),
+                1 => p = json!({"channel": "red"}),
+                2 => p = json!({"points": puntos}),
+                3 => p["points"] = json!([[0.0, 0.0], [1.0, 1.0]]),
+                4 => p["points"] = json!([[0.0, 0.1], [0.5], ["a", 0.2], [0.8, 0.7], [1.0, 1.0]]),
+                _ => {}
+            }
+            ("develop.curve", p)
+        }
+        6..=8 => {
+            let c =
+                ["all", "point", "parametric", "master", "rgb", "luma", "red", "green", "blue", "alfa"][r.entre(10)];
+            ("curve.reset", if r.entre(8) == 0 { json!({}) } else { json!({"channel": c}) })
+        }
+        _ => {
+            let n = ["Linear", "Medium Contrast", "Strong Contrast", " strong contrast ", "Otra", ""][r.entre(6)];
+            ("curve.applyPreset", json!({"name": n}))
+        }
+    }
+}
+
+/// Las órdenes de la curva de puntos en su `Session`, y por dónde de la curva entra un punto de la foto (`develop.targeted`).
+fn curva(carpeta: &str) -> Value {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let mut r = Sorteo(0x5eed_cedf_c0a7_0080);
+    let iniciales = [
+        json!({}),
+        json!({"curve": {"highlights": 20.0, "lights": -15.0, "darks": 30.0, "shadows": -40.0, "split_mid": 40.0, "refine_saturation": 60.0}}),
+        json!({"curve": {"master": [{"x": 0.0, "y": 0.05}, {"x": 0.4, "y": 0.5}, {"x": 1.0, "y": 0.9}], "blue": [{"x": 0.0, "y": 0.1}, {"x": 1.0, "y": 1.0}]}}),
+    ];
+    let mut casos = Vec::new();
+    for inicial in &iniciales {
+        for _ in 0..60 {
+            let mut s = lightcraft_engine::Session::new();
+            let id = s.catalog.alloc_photo_id();
+            let p = Photo::new(id, Source::Demo { scene: 0 }, "LC.JPG", "JPEG", 3000, 2000, "2026-12-24T00:00:00");
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).expect("foto");
+            s.selection = lightcraft_engine::Selection::single(id);
+            let mut d: lightcraft_develop::DevelopSettings = serde_json::from_value(inicial.clone()).expect("inicial");
+            // unos ajustes sin `process` son del proceso 1, que aplica la curva en otro sitio
+            d.process = lightcraft_develop::ProcessVersion::LATEST;
+            s.set_develop(id, d, "Inicial").expect("inicial");
+            let mut pasos = Vec::new();
+            for _ in 0..2 + r.entre(8) {
+                let (orden, p) = orden_curva(&mut r);
+                let p: Value = serde_json::from_str(&p.to_string()).expect("json");
+                let error = s.execute(orden, &p).is_err();
+                let curve = serde_json::to_value(&s.develop_of(id).expect("revelado").curve).expect("curva");
+                pasos.push(json!({"orden": orden, "params": p, "error": error, "curve": curve}));
+            }
+            casos.push(json!({"inicial": inicial, "pasos": pasos}));
+        }
+    }
+    let ajustes = [
+        json!({}),
+        json!({"light": {"exposure": 0.7, "contrast": -20.0}, "curve": {"lights": 25.0}}),
+        json!({"crop": {"geometry": {"rect": {"x0": 0.2, "y0": 0.1, "x1": 0.9, "y1": 0.7}, "angle": 5.0}}, "orientation": "Rotate90"}),
+    ];
+    let mut toques = Vec::new();
+    for f in ["srgb_q90.jpg", "p3_16.tif", "geometria/manchas.png", "gris_16.png"] {
+        for inicial in &ajustes {
+            for canal in ["master", "red", "green", "blue"] {
+                for _ in 0..4 {
+                    let (x, y) = ((r.unif(0.02, 0.98) * 1e4).round() / 1e4, (r.unif(0.02, 0.98) * 1e4).round() / 1e4);
+                    let mut s = lightcraft_engine::Session::new().with_fs();
+                    let v =
+                        s.execute("library.import", &json!({"paths": [format!("{carpeta}/{f}")]})).expect("importar");
+                    let id = v["imported"][0].as_u64().expect("importada");
+                    s.execute("library.select", &json!({"ids": [id], "active": id})).expect("elegir");
+                    let id = lightcraft_catalog::PhotoId(id);
+                    let mut d: lightcraft_develop::DevelopSettings =
+                        serde_json::from_value(inicial.clone()).expect("inicial");
+                    // unos ajustes sin `process` son del proceso 1, que aplica la curva en otro sitio
+                    d.process = lightcraft_develop::ProcessVersion::LATEST;
+                    s.set_develop(id, d, "Inicial").expect("inicial");
+                    // su `x` e `y` son de la foto orientada sin recortar; las nuestras, de la vista
+                    let src = s.source_now(id, lightcraft_engine::media::SourceLevel::Thumb).expect("fuente");
+                    let d = s.develop_of(id).expect("revelado");
+                    let marco = lightcraft_pipeline::frame_for(&src, &s.source_info(id), &d, true);
+                    let en = marco.out_to_norm(1, 1).apply(lightcraft_geom::Point::new(x, y));
+                    s.execute(
+                        "develop.targeted",
+                        &json!({"target": "curve", "channel": canal, "x": en.x, "y": en.y, "delta": 20.0}),
+                    )
+                    .expect("targeted");
+                    let c = serde_json::to_value(&s.develop_of(id).expect("revelado").curve).expect("curva");
+                    toques.push(
+                        json!({"foto": f, "inicial": inicial, "canal": canal, "x": x, "y": y, "puntos": c[canal]}),
+                    );
+                }
+            }
+        }
+    }
+    json!({
+        "lightcraft": "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023",
+        "generador": "engine/herramientas/oraculo_lightcraft curva",
+        "casos": casos,
+        "toques": toques,
+    })
+}
+
+/// El color por punto y arrastrar sobre la foto (T081) en su `Session`, sobre fotos importadas con sus decodificadores: de cada
+/// paso, el color que midió y cómo quedan los puntos, el mezclador y la mezcla B/N.
+fn color(carpeta: &str) -> Value {
+    use lightcraft_pipeline::colorops::{ColorInput, sample};
+    let mut r = Sorteo(0x5eed_cedf_c010_0081);
+    let q = |v: f64| (v * 1e4).round() / 1e4;
+    let iniciales = [
+        json!({}),
+        json!({"light": {"exposure": 0.4, "contrast": 20.0}, "color": {"vibrance": 40.0, "saturation": 25.0}, "curve": {"lights": 25.0}, "mixer": {"blue": {"hue": 30.0, "sat": 20.0, "lum": -10.0}}}),
+        json!({"crop": {"geometry": {"rect": {"x0": 0.2, "y0": 0.1, "x1": 0.9, "y1": 0.7}, "angle": 5.0}}, "orientation": "Rotate90"}),
+        // el mezclador gira los tonos antes de la mezcla B/N: lo que mide `develop.targeted` no es el color de la foto
+        json!({"treatment": "bw", "bw_mix": {"red": 30.0}, "mixer": {"red": {"hue": 80.0}, "yellow": {"hue": -90.0}, "blue": {"hue": 100.0, "sat": 40.0}}}),
+        json!({"point_colors": [
+            {"lum": 0.6, "chroma": 0.12, "hue": 40.0, "hue_shift": 60.0, "range": 80.0},
+            {"lum": 0.5, "chroma": 0.1, "hue": 250.0},
+            {"lum": 0.4, "chroma": 0.08, "hue": 140.0, "sat_shift": -50.0, "lum_shift": 40.0}]}),
+    ];
+    let campos = ["hueShift", "satShift", "lumShift", "variance", "range", "hueRange", "satRange", "lumRange"];
+    let mut casos = Vec::new();
+    for f in ["srgb_q90.jpg", "p3_16.tif", "adobe_8.tif", "geometria/manchas.png", "gris_16.png"] {
+        for inicial in &iniciales {
+            for _ in 0..3 {
+                let mut s = lightcraft_engine::Session::new().with_fs();
+                let v = s.execute("library.import", &json!({"paths": [format!("{carpeta}/{f}")]})).expect("importar");
+                let id = v["imported"][0].as_u64().expect("importada");
+                s.execute("library.select", &json!({"ids": [id], "active": id})).expect("elegir");
+                let id = lightcraft_catalog::PhotoId(id);
+                let mut d: lightcraft_develop::DevelopSettings =
+                    serde_json::from_value(inicial.clone()).expect("inicial");
+                d.process = lightcraft_develop::ProcessVersion::LATEST;
+                s.set_develop(id, d, "Inicial").expect("inicial");
+                let src = s.source_now(id, lightcraft_engine::media::SourceLevel::Thumb).expect("fuente");
+                let entera = s.source_now(id, lightcraft_engine::media::SourceLevel::Preview).expect("fuente");
+                let mut pasos = Vec::new();
+                for _ in 0..14 {
+                    let d = s.develop_of(id).expect("revelado");
+                    let n = d.point_colors.len();
+                    let (x, y) = (q(r.unif(0.01, 0.99)), q(r.unif(0.01, 0.99)));
+                    // su `x` e `y` son de la foto orientada sin recortar; las nuestras, de la vista
+                    let marco = lightcraft_pipeline::frame_for(&src, &s.source_info(id), &d, true);
+                    let en = marco.out_to_norm(1, 1).apply(lightcraft_geom::Point::new(x, y));
+                    let bn = d.treatment == lightcraft_develop::Treatment::Bw;
+                    let mide_en = |src: &lightcraft_raster::Rgb32f, e: ColorInput| {
+                        let [l, c, h] = sample(src, &s.source_info(id), &d, en, e).expect("muestra");
+                        json!({"lum": l as f64, "chroma": c as f64, "hue": (h as f64).to_degrees().rem_euclid(360.0)})
+                    };
+                    // sus órdenes miden en una miniatura de 512 px; `entera`, la misma cuenta sobre toda la foto
+                    let mide = |e| json!([mide_en(&src, e), mide_en(&entera, e)]);
+                    let (orden, suyos, nuestros, medido) = match r.entre(10) {
+                        0..=3 => {
+                            let p = json!({"x": en.x, "y": en.y});
+                            ("pointColor.pick", p, json!({"x": x, "y": y}), mide(ColorInput::Point))
+                        }
+                        4 => {
+                            let p = json!({"index": r.entre(n + 2)});
+                            ("pointColor.delete", p.clone(), p, Value::Null)
+                        }
+                        5 | 6 if n > 0 => {
+                            let campo = campos[r.entre(8)];
+                            let v = q(r.unif(if campo.contains("ange") { 0.0 } else { -100.0 }, 100.0));
+                            let p = json!({"control": format!("pointColor.{}.{campo}", r.entre(n)), "value": v});
+                            ("develop.set", p.clone(), p, Value::Null)
+                        }
+                        _ => {
+                            let que = ["hue", "sat", "lum"][r.entre(3)];
+                            let delta = q(r.unif(-90.0, 90.0));
+                            (
+                                "develop.targeted",
+                                json!({"target": que, "x": en.x, "y": en.y, "delta": delta}),
+                                json!({"target": que, "x": x, "y": y, "delta": delta}),
+                                mide(if bn { ColorInput::Bw } else { ColorInput::Mixer }),
+                            )
+                        }
+                    };
+                    let error = s.execute(orden, &suyos).is_err();
+                    let v = serde_json::to_value(&*s.develop_of(id).expect("revelado")).expect("revelado");
+                    // sólo lo que esa orden toca
+                    let mezcla = orden == "develop.targeted";
+                    let de = |k: &str, va: bool| if va { v[k].clone() } else { Value::Null };
+                    pasos.push(json!({
+                        "orden": orden, "params": nuestros, "medido": medido[0], "entera": medido[1], "error": error,
+                        "point_colors": de("point_colors", !mezcla), "mixer": de("mixer", mezcla), "bw_mix": de("bw_mix", mezcla),
+                    }));
+                }
+                casos.push(json!({"foto": f, "inicial": inicial, "pasos": pasos}));
+            }
+        }
+    }
+    json!({
+        "lightcraft": "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023",
+        "generador": "engine/herramientas/oraculo_lightcraft color",
+        "casos": casos,
+        "lisos": lisos(),
+    })
+}
+
+/// Lo que sale en el centro de cada una de las 24 casillas lisas de una carta con hasta ocho puntos de color y otros ajustes: donde
+/// no hay grano ni bordes, el revelado de CedarLabs (que mira además la foto sin grano) tiene que dar lo mismo.
+fn lisos() -> Vec<Value> {
+    use lightcraft_color::perceptual::{lab_to_lch, lch_to_lab, oklab_from_2020, oklab_to_2020};
+    let mut r = Sorteo(0x5eed_cedf_c010_0082);
+    let q = |v: f64| (v * 1e4).round() / 1e4;
+    // la misma carta que `tests/color_punto_grano.rs`: seis tonos por cuatro (dos cromas y dos luces), en casillas de 400 px
+    let colores: Vec<[f32; 3]> = (0..24)
+        .map(|i| {
+            let (tono, croma, luz) = (i % 6, [0.05, 0.11][i / 6 % 2], [0.45, 0.7][i / 12]);
+            oklab_to_2020(lch_to_lab([luz, croma, (20.0 + 60.0 * tono as f32).to_radians()]))
+        })
+        .collect();
+    let carta = lightcraft_raster::Rgb32f::from_fn(2400, 1600, |x, y| colores[y / 400 * 6 + x / 400]);
+    let otros = [
+        json!({}),
+        json!({"color": {"vibrance": 35.0, "saturation": 20.0}}),
+        json!({"mixer": {"blue": {"hue": 30.0, "sat": 20.0, "lum": -10.0}, "orange": {"sat": -30.0}}, "light": {"exposure": 0.3}}),
+        json!({"grading": {"shadows": {"hue": 220.0, "sat": 20.0, "lum": 5.0}, "global": {"hue": 40.0, "sat": 10.0, "lum": 0.0}}}),
+        json!({"treatment": "bw", "bw_mix": {"red": 30.0, "blue": -40.0}}),
+    ];
+    let mut casos = Vec::new();
+    for k in 0..40 {
+        let mut ajustes = otros[k % otros.len()].clone();
+        let puntos: Vec<Value> = (0..1 + r.entre(8))
+            .map(|_| {
+                // alrededor de un color de la carta
+                let [l, c, h] = lab_to_lch(oklab_from_2020(colores[r.entre(24)]));
+                let mut p = json!({
+                    "lum": q(l as f64 + r.unif(-0.05, 0.05)),
+                    "chroma": q((c as f64 + r.unif(-0.03, 0.03)).max(0.0)),
+                    "hue": q((h as f64).to_degrees() + r.unif(-12.0, 12.0)),
+                });
+                for campo in ["hue_shift", "sat_shift", "lum_shift", "variance"] {
+                    p[campo] = json!(q(r.unif(-60.0, 60.0)));
+                }
+                for campo in ["range", "hue_range", "sat_range", "lum_range"] {
+                    p[campo] = json!(q(r.unif(20.0, 100.0)));
+                }
+                p
+            })
+            .collect();
+        ajustes["point_colors"] = json!(puntos);
+        let mut d: lightcraft_develop::DevelopSettings = serde_json::from_value(ajustes.clone()).expect("ajustes");
+        d.process = lightcraft_develop::ProcessVersion::LATEST;
+        let req = lightcraft_pipeline::RenderRequest::fit(2400, 2400);
+        let v = lightcraft_pipeline::render(&carta, &lightcraft_pipeline::SourceInfo::default(), &d, &req);
+        assert_eq!((v.image.width, v.image.height), (2400, 1600));
+        let sale: Vec<[u8; 3]> = (0..24)
+            .map(|i| {
+                let p = v.image.data[(i / 6 * 400 + 200) * 2400 + i % 6 * 400 + 200];
+                [p[0], p[1], p[2]]
+            })
+            .collect();
+        casos.push(json!({"ajustes": ajustes, "sale": sale}));
+    }
+    casos
+}
+
+/// Lo automático (T079): `develop.auto`, `develop.wb` con `auto` y `develop.autoBwMix` en su `Session`, sobre fotos importadas
+/// con sus decodificadores, desde varios revelados de partida.
+fn automatico(carpeta: &str) -> Value {
+    let fotos = [
+        "srgb_q90.jpg",
+        "srgb_8.png",
+        "p3_16.tif",
+        "adobe_8.tif",
+        "meta_camara.jpg",
+        "geometria/horizonte_m6.png",
+        "geometria/verticales_m4.png",
+        "geometria/perspectiva.png",
+        "geometria/manchas.png",
+        "geometria/horizonte_grande_m45.png",
+        "gris_16.png",
+    ];
+    let iniciales = [
+        json!({}),
+        json!({"wb": {"mode": "custom", "temp": 5200.0, "tint": 12.0}, "light": {"exposure": 0.7, "contrast": -20.0}}),
+        json!({"orientation": "Rotate90", "channelMixer": {"green": {"red": 40.0, "green": 60.0, "blue": 0.0}}}),
+    ];
+    let mut casos = Vec::new();
+    for f in fotos {
+        let ruta = format!("{carpeta}/{f}");
+        for inicial in &iniciales {
+            let hacer = |orden: &str, p: Value| {
+                let mut s = lightcraft_engine::Session::new().with_fs();
+                let r = s.execute("library.import", &json!({"paths": [ruta]})).expect("importar");
+                let id = r["imported"][0].as_u64().expect("importada");
+                s.execute("library.select", &json!({"ids": [id], "active": id})).expect("elegir");
+                let id = lightcraft_catalog::PhotoId(id);
+                let d: lightcraft_develop::DevelopSettings = serde_json::from_value(inicial.clone()).expect("inicial");
+                s.set_develop(id, d, "Inicial").expect("inicial");
+                s.execute(orden, &p).expect(orden);
+                let v = serde_json::to_value(&*s.develop_of(id).expect("revelado")).expect("revelado");
+                json!({"light": v["light"], "color": v["color"], "wb": v["wb"], "treatment": v["treatment"], "bw_mix": v["bw_mix"]})
+            };
+            // Sus órdenes miden una miniatura de 512 px que hace su decodificador. Las mismas cuentas sobre su fuente de 2.560,
+            // que en estas fotos es la foto entera (menos la de 3.600):
+            let entera = {
+                let mut s = lightcraft_engine::Session::new().with_fs();
+                let r = s.execute("library.import", &json!({"paths": [ruta]})).expect("importar");
+                let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().expect("importada"));
+                let src = s.source_now(id, lightcraft_engine::media::SourceLevel::Preview).expect("fuente");
+                let info = s.source_info(id);
+                let d: lightcraft_develop::DevelopSettings = serde_json::from_value(inicial.clone()).expect("inicial");
+                let (t, matiz) = lightcraft_pipeline::auto::auto_wb(&src, &info);
+                json!({
+                    "ancho": src.width,
+                    "exposicion": lightcraft_pipeline::auto::auto_tone(&src, &info, &d).exposure,
+                    "balance": [t, matiz],
+                    "mezcla": lightcraft_pipeline::auto::auto_bw_mix(&src, &info, &d),
+                })
+            };
+            casos.push(json!({
+                "foto": f,
+                "inicial": inicial,
+                "entera": entera,
+                "auto": hacer("develop.auto", json!({})),
+                "balance": hacer("develop.wb", json!({"mode": "auto"})),
+                "mezcla": hacer("develop.autoBwMix", json!({})),
+            }));
+        }
+    }
+    json!({
+        "lightcraft": "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023",
+        "generador": "engine/herramientas/oraculo_lightcraft automatico",
+        "casos": casos,
+    })
+}
+
+/// Sumar a varias fotos (`develop.quickAdjust`) e igualar la exposición por los datos de la toma (`develop.matchExposure`), T085:
+/// dos fotos con sus ajustes y sus datos, la primera activa, y lo que deja en cada una.
+fn varias(carpeta: &str) -> Value {
+    use lightcraft_catalog::{Op, PhotoId};
+    let sesion = |ajustes: &[Value; 2], tomas: &[(&str, f32, u32); 2]| {
+        let mut s = lightcraft_engine::Session::new().with_fs();
+        let rutas = [format!("{carpeta}/srgb_8.png"), format!("{carpeta}/srgb_q90.jpg")];
+        let r = s.execute("library.import", &json!({"paths": rutas})).expect("importar");
+        let ids: Vec<u64> = r["imported"].as_array().expect("dos").iter().map(|v| v.as_u64().expect("id")).collect();
+        assert_eq!(ids.len(), 2);
+        for (i, id) in ids.iter().enumerate() {
+            let id = PhotoId(*id);
+            let mut m = s.catalog.photo(id).expect("foto").meta.clone();
+            (m.shutter, m.aperture, m.iso) = (tomas[i].0.into(), Some(tomas[i].1), Some(tomas[i].2));
+            s.commit("Datos", Op::SetMeta { id, meta: Box::new(m) }).expect("datos");
+            let d: lightcraft_develop::DevelopSettings = serde_json::from_value(ajustes[i].clone()).expect("ajustes");
+            s.set_develop(id, d, "Inicial").expect("inicial");
+        }
+        s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).expect("elegir");
+        (s, ids)
+    };
+    let mut azar = Lcg(0x085);
+    let controles = [
+        ("light.exposure", 5.0),
+        ("light.contrast", 100.0),
+        ("light.highlights", 100.0),
+        ("light.shadows", 100.0),
+        ("light.whites", 100.0),
+        ("light.blacks", 100.0),
+        ("effects.clarity", 100.0),
+        ("color.vibrance", 100.0),
+    ];
+    let mut entre = |tope: f64| (azar.next() as f64 / (1u32 << 24) as f64 * 2.0 - 1.0) * tope;
+    let mut ajustes = || {
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        for (id, tope) in controles {
+            // con dos decimales, que se leen iguales en los dos lados
+            let v = (entre(tope) * 100.0).round() / 100.0;
+            assert!(lightcraft_develop::controls::set(&mut d, id, v));
+        }
+        serde_json::to_value(d).expect("ajustes")
+    };
+    let valores = |s: &lightcraft_engine::Session, id: u64| {
+        let d = s.develop_of(PhotoId(id)).expect("revelado");
+        let v = controles.map(|(c, _)| (c.to_string(), json!(lightcraft_develop::controls::get(&d, c).expect(c))));
+        Value::Object(v.into_iter().collect())
+    };
+    let tomas =
+        [("1/100", 4.0f32, 100u32), ("1/450", 5.6, 160), ("1/8", 2.8, 6400), ("2.5", 11.0, 200), ("1/4000", 1.4, 50)];
+    let (mut sumas, mut igualadas) = (Vec::new(), Vec::new());
+    for (id, tope) in controles {
+        for parte in [1.0 / 15.0, -1.0 / 5.0, 0.8] {
+            let (aj, cuanto) = ([ajustes(), ajustes()], tope * parte);
+            let (mut s, ids) = sesion(&aj, &[tomas[0], tomas[1]]);
+            let antes = [valores(&s, ids[0]), valores(&s, ids[1])];
+            s.execute("develop.quickAdjust", &json!({"control": id, "delta": cuanto})).expect("sumar");
+            let despues = [valores(&s, ids[0]), valores(&s, ids[1])];
+            sumas.push(json!({"control": id, "cuanto": cuanto, "antes": antes, "despues": despues}));
+        }
+    }
+    for a in tomas {
+        for b in tomas {
+            let (mut s, ids) = sesion(&[ajustes(), ajustes()], &[a, b]);
+            let antes = [valores(&s, ids[0]), valores(&s, ids[1])];
+            s.execute("develop.matchExposure", &json!({})).expect("igualar");
+            let despues = [valores(&s, ids[0]), valores(&s, ids[1])];
+            igualadas.push(json!({"tomas": [[a.0, a.1, a.2], [b.0, b.1, b.2]], "antes": antes, "despues": despues}));
+        }
+    }
+    json!({
+        "lightcraft": "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023",
+        "generador": "engine/herramientas/oraculo_lightcraft varias",
+        "sumar": sumas,
+        "igualar": igualadas,
+    })
+}
+
 fn main() {
     let t = if std::env::args().nth(1).as_deref() == Some("recetas") {
         recetas()
@@ -1020,8 +1712,24 @@ fn main() {
         plantillas()
     } else if std::env::args().nth(1).as_deref() == Some("recorte") {
         recorte()
+    } else if std::env::args().nth(1).as_deref() == Some("mascaras") {
+        mascaras()
+    } else if std::env::args().nth(1).as_deref() == Some("guiada") {
+        json!({
+            "lightcraft": "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023",
+            "generador": "engine/herramientas/oraculo_lightcraft guiada",
+            "casos": secuencias(0x5eed_cedf_1a85_0034, orden_guiada),
+        })
     } else if std::env::args().nth(1).as_deref() == Some("geometria") {
         geometria(&std::env::args().nth(2).unwrap_or_else(|| "../../fixtures".into()))
+    } else if std::env::args().nth(1).as_deref() == Some("curva") {
+        curva(&std::env::args().nth(2).unwrap_or_else(|| "../../fixtures".into()))
+    } else if std::env::args().nth(1).as_deref() == Some("color") {
+        color(&std::env::args().nth(2).unwrap_or_else(|| "../../fixtures".into()))
+    } else if std::env::args().nth(1).as_deref() == Some("varias") {
+        varias(&std::env::args().nth(2).unwrap_or_else(|| "../../fixtures".into()))
+    } else if std::env::args().nth(1).as_deref() == Some("automatico") {
+        automatico(&std::env::args().nth(2).unwrap_or_else(|| "../../fixtures".into()))
     } else {
         json!({
             "lightcraft": "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023",

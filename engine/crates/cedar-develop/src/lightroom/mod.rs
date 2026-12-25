@@ -2,11 +2,12 @@
 //! y, antes de 2018, `.lrtemplate`. También se lee el revelado que lleva dentro una foto (los «DNG presets» del móvil).
 //!
 //! Leer sigue a Lightcraft (`crates/engine/src/crs.rs` y `preset_import.rs`, rev `8bafed2`, MIT o Apache-2.0), con la tabla de
-//! [`tabla`] y estas diferencias: CedarLabs sólo abre fotos ya reveladas (TIFF, JPEG, PNG), así que un balance en kelvin, que
-//! es de RAW, no se aplica y se dice; y las máscaras, los retoques, el recorte y los perfiles no se traen, y también se dicen.
+//! [`tabla`] y estas diferencias: el balance de CedarLabs va siempre respecto al de la foto, también en un RAW (T067), así que uno
+//! en kelvin no se aplica y se dice; y las máscaras, los retoques, el recorte y los perfiles no se traen, y también se dicen.
 //! Escribir es de CedarLabs: Lightcraft no lo hace. La regla de los dos sentidos es que **nada se pierde en silencio**: lo que
-//! no cabe sale en `perdido` o en `no_caben`.
+//! no cabe sale en `perdido` o en `no_caben`. Los ajustes guardados de una máscara los lee [`locales`].
 
+mod locales;
 mod lua;
 mod tabla;
 
@@ -18,6 +19,7 @@ use lightcraft_meta::XmpValue;
 use serde_json::{Map, Value, json};
 
 use crate::{Develop, Material};
+pub use locales::LOCALES;
 pub use tabla::TABLA;
 
 type Campos = BTreeMap<String, Vec<String>>;
@@ -32,6 +34,8 @@ pub struct PresetLeido {
     pub grupo: Option<String>,
     pub ajustes: Value,
     pub perdido: Vec<String>,
+    /// Es de una máscara y no de toda la foto (T071): `ajustes` son los de [`crate::mascaras::ajustes`].
+    pub de_mascara: bool,
 }
 
 /// Un preset escrito para Lightroom y Camera Raw, y lo que no cabe en él.
@@ -293,8 +297,8 @@ impl<'a> Lector<'a> {
         }
     }
 
-    /// El balance. Aquí todas las fotos llegan reveladas: vale el relativo (el que Lightroom usa con un JPEG) o unos kelvin
-    /// con la referencia de su foto; unos kelvin solos, o «Luz de día», son de un RAW, y puestos aquí teñirían la foto.
+    /// El balance. Aquí va respecto al de la foto, también en un RAW: vale el relativo (el que Lightroom usa con un JPEG) o
+    /// unos kelvin con la referencia de su foto; unos kelvin solos, o «Luz de día», puestos aquí teñirían la foto.
     fn leer_balance(&mut self) {
         let modo = self.texto("WhiteBalance").map(|m| m.to_ascii_lowercase().replace(' ', ""));
         let (abs, tinte_abs) = (self.num("Temperature"), self.num("Tint"));
@@ -368,10 +372,8 @@ fn de_campos(campos: &Campos) -> (Value, Vec<String>) {
 
 /// Los campos `crs:` de un `.lrtemplate`, y su título. Las curvas son listas x1, y1, x2, y2…; lo que no es un valor suelto
 /// (máscaras, retoques) queda como «(tabla)», para que se diga.
-fn campos_de_lua(texto: &str) -> std::result::Result<(Option<String>, Campos), String> {
+fn campos_de_lua(raiz: &lua::Lua) -> std::result::Result<Campos, String> {
     use lua::Lua;
-    let raiz = lua::parse_lua(texto)?;
-    let titulo = raiz.get("title").or_else(|| raiz.get("internalName")).and_then(Lua::str).map(lua::delocalize);
     let ajustes = raiz.get("value").and_then(|v| v.get("settings")).ok_or("no lleva ajustes de revelado")?;
     let Lua::Table(_, campos) = ajustes else { return Err("no lleva ajustes de revelado".into()) };
     let suelto = |v: &Lua| match v {
@@ -408,7 +410,7 @@ fn campos_de_lua(texto: &str) -> std::result::Result<(Option<String>, Campos), S
             }
         }
     }
-    Ok((titulo, out))
+    Ok(out)
 }
 
 /// Si un valor de XMP no lleva nada dentro.
@@ -445,8 +447,31 @@ pub fn leer(fichero: &str, bytes: &[u8]) -> Result<PresetLeido> {
     let ext = ruta.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let mal = |que: String| Error::Decode(format!("«{tallo}»: {que}"));
     let foto = matches!(ext.as_str(), "dng" | "jpg" | "jpeg" | "tif" | "tiff");
+    let limpio = |s: Option<String>| s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let sin_nada = |que: &str, perdido: &[String]| {
+        mal(if perdido.is_empty() {
+            que.into()
+        } else {
+            format!("sólo lleva lo que CedarLabs no tiene: {}", perdido.join(", "))
+        })
+    };
+    let de_mascara = |titulo: Option<String>, grupo, (a, perdido): (Map<String, Value>, Vec<String>)| {
+        let a = crate::mascaras::ajustes(&Value::Object(a))?;
+        if a.is_empty() {
+            return Err(sin_nada("no ajusta nada", &perdido));
+        }
+        let nombre = limpio(titulo).unwrap_or_else(|| tallo.clone());
+        Ok(PresetLeido { nombre, grupo: limpio(grupo), ajustes: Value::Object(a), perdido, de_mascara: true })
+    };
     let (titulo, campos) = match ext.as_str() {
-        "lrtemplate" => campos_de_lua(String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}')).map_err(mal)?,
+        "lrtemplate" => {
+            let raiz = lua::parse_lua(String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}')).map_err(mal)?;
+            let titulo = locales::titulo(&raiz);
+            if let Some(l) = locales::de_lua(&raiz) {
+                return de_mascara(titulo, None, l);
+            }
+            (titulo, campos_de_lua(&raiz).map_err(mal)?)
+        }
         "xmp" | "dng" | "jpg" | "jpeg" | "tif" | "tiff" => {
             let texto = if foto {
                 xmp_de_una_foto(bytes).ok_or_else(|| mal("la foto no lleva ajustes dentro".into()))?
@@ -454,7 +479,15 @@ pub fn leer(fichero: &str, bytes: &[u8]) -> Result<PresetLeido> {
                 String::from_utf8_lossy(bytes).to_string()
             };
             let d = lightcraft_meta::parse_xmp(texto.trim_start_matches('\u{feff}')).map_err(|e| mal(e.to_string()))?;
-            let nombre = d.properties.get("crs:Name").and_then(|v| v.first()).cloned();
+            let primero = |k: &str| d.properties.get(k).and_then(|v| v.first()).cloned();
+            let nombre = primero("crs:Name");
+            // Uno que no dice de qué es y lleva ajustes de los dos es de revelado: sus campos locales se dicen.
+            if !foto
+                && let Some(l) = locales::de_xmp(&d)
+                && (primero("crs:PresetType").is_some() || de_campos(&d.properties).0 == json!({}))
+            {
+                return de_mascara(nombre, primero("crs:Group"), l);
+            }
             let mut campos = d.properties;
             // De una lista de estructuras (máscaras, retoques) `properties` sólo dice «» y lo de dentro está en `values`: sin
             // esto se perdería sin decirlo.
@@ -482,19 +515,14 @@ pub fn leer(fichero: &str, bytes: &[u8]) -> Result<PresetLeido> {
         }
     }
     if ajustes.as_object().is_none_or(Map::is_empty) {
-        let que = if perdido.is_empty() {
-            "no lleva ajustes de revelado".into()
-        } else {
-            format!("sólo lleva lo que CedarLabs no tiene: {}", perdido.join(", "))
-        };
-        return Err(mal(que));
+        return Err(sin_nada("no lleva ajustes de revelado", &perdido));
     }
-    let limpio = |s: Option<String>| s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     Ok(PresetLeido {
         nombre: limpio(titulo).unwrap_or(tallo),
         grupo: limpio(campos.get("crs:Group").and_then(|v| v.first()).cloned()),
         ajustes,
         perdido,
+        de_mascara: false,
     })
 }
 
@@ -717,8 +745,11 @@ fn paquete(
 /// Lo que un revelado cambia frente al de partida, como ajustes parciales: lo que se exporta de una foto.
 pub fn cambios(d: &Develop) -> Value {
     let (mut a, mut b) = (Vec::new(), Vec::new());
-    hojas(&d.develop.to_json_for_merge(), "", &mut a);
-    hojas(&lightcraft_develop::DevelopSettings::default().to_json_for_merge(), "", &mut b);
+    hojas(&d.visible().develop.to_json_for_merge(), "", &mut a);
+    // el proceso no es un ajuste: con el suyo, el de una foto de antes no sale como un cambio
+    let de_partida =
+        lightcraft_develop::DevelopSettings { process: d.develop.process, ..crate::documento::por_defecto() };
+    hojas(&de_partida.to_json_for_merge(), "", &mut b);
     let neutro: BTreeMap<_, _> = b.into_iter().collect();
     let mut out = json!({});
     for (ruta, v) in a {

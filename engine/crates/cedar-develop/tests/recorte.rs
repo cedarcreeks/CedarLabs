@@ -3,13 +3,17 @@
 //! aquí dan el mismo recorte, la misma orientación, la misma geometría y las mismas reparaciones (máscaras, puntos de
 //! clonar, ojos rojos: giran con la foto) tras cada orden, y fallan las mismas.
 //!
-//! Diferencias aprobadas, escritas antes de comparar: **ninguna en los estados** (igualdad exacta de los números); los
-//! textos de los errores no se comparan (los de CedarLabs van en español), sólo que haya error.
+//! Diferencias aprobadas, escritas antes de comparar: **ninguna en los estados** (igualdad exacta de los números), y desde el
+//! 24-dic una en las órdenes (T074): con la foto volteada en un solo eje, girar a la derecha es en Lightcraft girar a la izquierda
+//! lo que se ve, y al revés; aquí, su orden se compara con la contraria nuestra (`la_que_hace_lo_mismo`). Y otra del mismo día (T076):
+//! al girar con la perspectiva puesta, Lightcraft la deja como estaba y aquí gira. En esos giros se exigen iguales el recorte, la
+//! orientación y las máscaras, y la secuencia sigue desde su estado; la geometría y las reparaciones las juzga `t076_…`. Los textos de los errores no se comparan (los de CedarLabs van en español), sólo que haya error.
 
 use std::collections::BTreeMap;
 
 use cedar_develop::recorte::{self, ORDENES};
-use cedar_develop::{Develop, LIGHTCRAFT_REV};
+use cedar_develop::{Develop, ORACULO_REV};
+use cedar_develop::{manos, mascaras};
 use lightcraft_develop::DevelopSettings;
 use serde_json::{Value, json};
 
@@ -26,19 +30,29 @@ fn estado(d: &DevelopSettings) -> Value {
     })
 }
 
+/// La orden nuestra que hace lo que `orden` en Lightcraft con la foto como está en `d`.
+fn la_que_hace_lo_mismo<'a>(orden: &'a str, d: &DevelopSettings) -> &'a str {
+    match orden {
+        "photo.rotateRight" if d.crop.flip_h != d.crop.flip_v => "photo.rotateLeft",
+        "photo.rotateLeft" if d.crop.flip_h != d.crop.flip_v => "photo.rotateRight",
+        o => o,
+    }
+}
+
 #[test]
 fn g1_las_ordenes_de_recorte_son_las_de_lightcraft() {
     let t = tabla();
-    assert_eq!(t["lightcraft"], LIGHTCRAFT_REV, "la tabla es de otra rev de Lightcraft");
+    assert_eq!(t["lightcraft"], ORACULO_REV, "la tabla es de otra rev de Lightcraft");
     let casos = t["casos"].as_array().expect("casos");
     let mut diferencias = Vec::new();
+    let (mut al_reves, mut con_perspectiva) = (0, 0);
     // por orden: (pasos, errores)
     let mut cuenta: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for (i, c) in casos.iter().enumerate() {
         let (ancho, alto) = (c["ancho"].as_u64().unwrap() as u32, c["alto"].as_u64().unwrap() as u32);
         // un revelado entero, o varios guardados uno tras otro (como `set_develop` en el oráculo)
         let pedidos = c["inicial"].as_array().cloned().unwrap_or_else(|| vec![c["inicial"].clone()]);
-        let mut inicial = DevelopSettings::default();
+        let mut inicial = cedar_develop::por_defecto();
         for v in pedidos {
             let pedido: DevelopSettings = serde_json::from_value(v).expect("inicial");
             inicial = recorte::guardar(ancho, alto, &inicial, pedido);
@@ -50,7 +64,9 @@ fn g1_las_ordenes_de_recorte_son_las_de_lightcraft() {
         for (j, p) in c["pasos"].as_array().unwrap().iter().enumerate() {
             let orden = p["orden"].as_str().unwrap();
             assert!(ORDENES.contains(&orden), "la tabla trae una orden que no está en ORDENES: {orden}");
-            let r = recorte::aplicar(&doc, ancho, alto, orden, &p["params"]);
+            let nuestra = la_que_hace_lo_mismo(orden, &doc.develop);
+            al_reves += usize::from(nuestra != orden);
+            let r = recorte::aplicar(&doc, ancho, alto, nuestra, &p["params"]);
             let e = cuenta.entry(orden.to_string()).or_default();
             e.0 += 1;
             e.1 += usize::from(r.is_err());
@@ -59,6 +75,22 @@ fn g1_las_ordenes_de_recorte_son_las_de_lightcraft() {
             }
             if let Ok(d) = r {
                 doc = d;
+            }
+            let suyo = &p["estado"];
+            let nuestro = estado(&doc.develop);
+            if orden.starts_with("photo.rotate") && nuestro["geometry"] != suyo["geometry"] {
+                con_perspectiva += 1;
+                for k in ["crop", "orientation", "masks"] {
+                    if nuestro[k] != suyo[k] {
+                        diferencias
+                            .push(format!("caso {i} paso {j} {orden}, {k}: {} frente a {}", nuestro[k], suyo[k]));
+                    }
+                }
+                let de = |k: &str| suyo[k].clone();
+                let d = &mut doc.develop;
+                d.geometry = serde_json::from_value(de("geometry")).expect("geometría");
+                d.spots = serde_json::from_value(de("spots")).expect("puntos");
+                d.red_eye = serde_json::from_value(de("red_eye")).expect("ojos");
             }
             if estado(&doc.develop) != p["estado"] {
                 diferencias.push(format!(
@@ -71,6 +103,11 @@ fn g1_las_ordenes_de_recorte_son_las_de_lightcraft() {
         }
     }
     assert!(diferencias.is_empty(), "{} diferencias:\n{}", diferencias.len(), diferencias.join("\n"));
+    assert_eq!(
+        (al_reves, con_perspectiva),
+        (17, 28),
+        "giros con la foto volteada en un solo eje, y con la perspectiva puesta"
+    );
     // la tabla que se juzgó, contada: si se regenera con otro sorteo, se ve aquí
     let total: usize = cuenta.values().map(|c| c.0).sum();
     let errores: usize = cuenta.values().map(|c| c.1).sum();
@@ -94,7 +131,7 @@ fn g1_una_orden_desconocida_es_un_error_y_no_toca_el_documento() {
 
 #[test]
 fn g1_el_marco_sigue_a_la_orientacion() {
-    let mut d = DevelopSettings::default();
+    let mut d = cedar_develop::por_defecto();
     assert_eq!(recorte::marco(3000, 2000, &d), (3000.0, 2000.0));
     d.orientation = d.orientation.rotated(true);
     assert_eq!(recorte::marco(3000, 2000, &d), (2000.0, 3000.0));
@@ -166,6 +203,213 @@ fn g1_el_recorte_llega_a_la_exportacion() {
         &entera[239 * canales..240 * canales],
         "volteada, el primer píxel es el último de la fila"
     );
+}
+
+fn todas_las_orientaciones() -> Vec<lightcraft_geom::Orientation> {
+    use lightcraft_geom::Orientation;
+    let giros = |o: Orientation| std::iter::successors(Some(o), |o| Some(o.rotated(true))).take(4);
+    giros(Orientation::Normal).chain(giros(Orientation::Normal.flipped_h())).collect()
+}
+
+/// T074: girar a la derecha es girar a la derecha lo que se ve, volteada o no: lo de arriba queda a la derecha. En las 8
+/// orientaciones y los 4 volteos, con recorte y ángulo, punto a punto; y a la izquierda, al revés.
+#[test]
+fn t074_girar_gira_lo_que_se_ve() {
+    use lightcraft_geom::Point;
+    use lightcraft_pipeline::geometry::Frame;
+    let (w, h) = (3000u32, 2000u32);
+    // dónde se ve un punto de la foto tal como está guardada
+    let se_ve = |d: &DevelopSettings, x: f64, y: f64| {
+        let (x, y) = d.orientation.map(x, y, 1.0, 1.0);
+        Frame::new(w as usize, h as usize, d, true).norm_to_out(1, 1).apply(Point::new(x, y))
+    };
+    for (i, o) in todas_las_orientaciones().into_iter().enumerate() {
+        for (flip_h, flip_v) in [(false, false), (true, false), (false, true), (true, true)] {
+            for angulo in [0.0, 7.5] {
+                let mut d = DevelopSettings { orientation: o, ..Default::default() };
+                (d.crop.flip_h, d.crop.flip_v) = (flip_h, flip_v);
+                d.crop.geometry.rect = lightcraft_geom::Rect { x0: 0.2, y0: 0.1, x1: 0.7, y1: 0.8 };
+                d.crop.geometry.angle = angulo;
+                let doc = Develop { develop: d, ..Develop::neutral() };
+                for (orden, derecha) in [("photo.rotateRight", true), ("photo.rotateLeft", false)] {
+                    let g = recorte::aplicar(&doc, w, h, orden, &json!({})).unwrap();
+                    for (x, y) in [(0.3, 0.2), (0.6, 0.35), (0.45, 0.7)] {
+                        let (a, b) = (se_ve(&doc.develop, x, y), se_ve(&g.develop, x, y));
+                        let va = if derecha { (1.0 - a.y, a.x) } else { (a.y, 1.0 - a.x) };
+                        assert!(
+                            (b.x - va.0).abs() < 1e-9 && (b.y - va.1).abs() < 1e-9,
+                            "{orden}, orientación {i} {o:?}, volteo {flip_h} {flip_v}, {angulo}°: {a:?} → {b:?}, y tocaba {va:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Y en los píxeles, con una máscara: la foto volteada y girada a la derecha es la volteada, girada.
+#[test]
+fn t074_girar_volteada_en_los_pixeles() {
+    let s = cedar_develop::Session::open(&ruta("p3_16.tif")).unwrap();
+    let (w, h) = (s.engine().image().width, s.engine().image().height);
+    let mut d = recorte::aplicar(&Develop::neutral(), w, h, "photo.flipHorizontal", &json!({})).unwrap();
+    let sin = exportar(&s, &d, "t074_sin.tif").2;
+    // un degradado en diagonal, que gire con la foto
+    let (desde, hasta) = ([0.1, 0.2], [0.6, 0.9]);
+    let a = manos::Arrastre { desde, hasta, alt: false, mayusculas: false, fino: false };
+    let (m, id) = manos::dibujar(&d, w, h, None, "linear", &json!({}), a).unwrap();
+    d = mascaras::aplicar(&m, w, h, id, "mask.adjust", &json!({"values": {"exposure": 1.0}})).unwrap().0;
+    let (wa, ha, a) = exportar(&s, &d, "t074_antes.tif");
+    let g = recorte::aplicar(&d, w, h, "photo.rotateRight", &json!({})).unwrap();
+    let (wb, hb, b) = exportar(&s, &g, "t074_girada.tif");
+    assert_eq!((wb, hb), (ha, wa));
+    assert!(sin.iter().zip(&a).any(|(x, y)| x.abs_diff(*y) > 5000), "la máscara no se nota");
+    let canales = a.len() / (wa * ha) as usize;
+    let (wa, ha) = (wa as usize, ha as usize);
+    let mut peor = 0;
+    for y in 0..ha {
+        for x in 0..wa {
+            for c in 0..canales {
+                // lo de arriba a la izquierda queda arriba a la derecha
+                let (p, q) = (a[(y * wa + x) * canales + c], b[(x * ha + (ha - 1 - y)) * canales + c]);
+                peor = peor.max(p.abs_diff(q));
+            }
+        }
+    }
+    assert!(peor <= 8, "hasta {peor} niveles de 65.535");
+}
+
+/// T076: girar gira también la perspectiva, la que guardó un modo automático y la de los deslizadores. Documentos al azar: cada punto de
+/// la foto cae donde toca en la vista girada, un punto de clonar sigue sobre lo que tapaba, y desgirar o dar la vuelta entera lo
+/// devuelven.
+#[test]
+fn t076_girar_gira_la_perspectiva() {
+    use lightcraft_geom::{Homography, Point};
+    use lightcraft_pipeline::geometry::Frame;
+    let mut semilla = 0x0076_0001u64;
+    let mut azar = |a: f64, b: f64| {
+        semilla = semilla.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        a + (b - a) * ((semilla >> 33) as f64 / (1u64 << 31) as f64)
+    };
+    let (mut peor, mut peor_punto, mut lo_que_seria, mut con_las_dos) = (0f64, 0f64, 0f64, 0);
+    for i in 0..400 {
+        let (w, h) = [(3000u32, 2000u32), (2000, 3000), (1200, 1801)][i % 3];
+        let lado = f64::from(w.max(h));
+        let mut d = DevelopSettings { orientation: todas_las_orientaciones()[i % 8], ..Default::default() };
+        (d.crop.flip_h, d.crop.flip_v) = (azar(0.0, 1.0) < 0.5, azar(0.0, 1.0) < 0.5);
+        let (x, y) = (azar(0.0, 0.3), azar(0.0, 0.3));
+        d.crop.geometry.rect = lightcraft_geom::Rect { x0: x, y0: y, x1: x + 0.6, y1: y + 0.6 };
+        d.crop.geometry.angle = azar(-15.0, 15.0);
+        // uno solo, o todos
+        let g = &mut d.geometry;
+        let todos = i % 2 == 0;
+        let pone = |k: usize| todos || i / 2 % 7 == k;
+        let mut v = |k: usize, tope: f64| if pone(k) { azar(-tope, tope) } else { 0.0 };
+        (g.vertical, g.horizontal, g.rotate) = (v(0, 60.0), v(1, 60.0), v(2, 8.0));
+        (g.aspect, g.scale) = (v(3, 40.0), 100.0 + v(4, 20.0));
+        (g.offset_x, g.offset_y) = (v(5, 20.0), v(6, 20.0));
+        con_las_dos += usize::from(g.vertical != 0.0 && g.horizontal != 0.0);
+        if i % 3 != 0 {
+            g.upright = lightcraft_develop::Upright::Full;
+            let mut e = |a: f64| azar(-a, a);
+            g.upright_transform =
+                Some(Homography([1.0 + e(0.1), e(0.1), e(0.1), e(0.1), 1.0 + e(0.1), e(0.1), e(0.2), e(0.2), 1.0]));
+        }
+        let punto = Point::new(0.5 + azar(-0.2, 0.2), 0.5 + azar(-0.2, 0.2));
+        d.spots.push(lightcraft_develop::Spot { points: vec![punto], ..Default::default() });
+        let doc = Develop { develop: d, ..Develop::neutral() };
+        // dónde se ve un punto de la foto como está guardada, en píxeles de la vista desde su centro
+        let se_ve = |d: &DevelopSettings, x: f64, y: f64| {
+            let m = Frame::new(w as usize, h as usize, d, true);
+            let r = d.crop.geometry.rect_px(m.ow, m.oh);
+            let (x, y) = d.orientation.map(x, y, 1.0, 1.0);
+            let v = m.norm_to_out(1, 1).apply(m.corrected_to_transformed(Point::new(x, y)));
+            ((v.x - 0.5) * r.width(), (v.y - 0.5) * r.height())
+        };
+        // y qué hay en la foto debajo del punto de clonar
+        let tapa = |d: &DevelopSettings| {
+            let p = Frame::new(w as usize, h as usize, d, true).transformed_to_corrected(d.spots[0].points[0]);
+            let (x, y) = d.orientation.inverse().map(p.x, p.y, 1.0, 1.0);
+            (x * f64::from(w), y * f64::from(h))
+        };
+        for (orden, vuelta, s) in
+            [("photo.rotateRight", "photo.rotateLeft", 1.0), ("photo.rotateLeft", "photo.rotateRight", -1.0)]
+        {
+            let gira = |d: &Develop, orden: &str| recorte::aplicar(d, w, h, orden, &json!({})).unwrap();
+            let g = gira(&doc, orden);
+            let sin = {
+                let mut d = g.develop.clone();
+                d.geometry = doc.develop.geometry.clone();
+                d
+            };
+            for (x, y) in [(0.35, 0.35), (0.65, 0.4), (0.5, 0.65), (0.4, 0.6)] {
+                let (a, b, c) = (se_ve(&doc.develop, x, y), se_ve(&g.develop, x, y), se_ve(&sin, x, y));
+                let va = (-s * a.1, s * a.0);
+                let lejos = |q: (f64, f64)| (q.0 - va.0).hypot(q.1 - va.1) / lado;
+                peor = peor.max(lejos(b));
+                lo_que_seria = lo_que_seria.max(lejos(c));
+                assert!(lejos(b) < 1e-4, "{i} {orden}: {a:?} → {b:?}, y tocaba {va:?}\n{:?}", doc.develop.geometry);
+            }
+            let (a, b) = (tapa(&doc.develop), tapa(&g.develop));
+            let mueve = (a.0 - b.0).hypot(a.1 - b.1) / lado;
+            peor_punto = peor_punto.max(mueve);
+            assert!(mueve < 1e-4, "{i} {orden}: el punto de clonar pasa de {a:?} a {b:?}");
+            let entera = (0..4).fold(doc.clone(), |d, _| gira(&d, orden));
+            for (que, d) in [("desgirar", gira(&g, vuelta)), ("la vuelta entera", entera)] {
+                let (a, b) = (estado(&doc.develop), estado(&d.develop));
+                assert!(casi(&a, &b), "{i} {orden}, {que}:\n{a}\n{b}");
+            }
+        }
+    }
+    println!("a {peor:.1e} como mucho, el punto a {peor_punto:.1e}; sin girar la geometría, {lo_que_seria:.2}");
+    assert!(lo_que_seria > 0.1 && con_las_dos == 200, "el caso difícil: {lo_que_seria}, {con_las_dos}");
+}
+
+/// Y en los píxeles: la foto con la perspectiva corregida, exportada girada, es la exportada sin girar, girada.
+#[test]
+fn t076_girar_con_perspectiva_en_los_pixeles() {
+    let s = cedar_develop::Session::open(&ruta("p3_16.tif")).unwrap();
+    let (w, h) = (s.engine().image().width, s.engine().image().height);
+    let geometria =
+        json!({"geometry": {"vertical": 40.0, "horizontal": -25.0, "aspect": 15.0, "scale": 110.0, "offset_x": 5.0}});
+    let develop: DevelopSettings = serde_json::from_value(geometria).unwrap();
+    let d = Develop { develop, ..Develop::neutral() };
+    let (wa, ha, a) = exportar(&s, &d, "t076_antes.tif");
+    let g = recorte::aplicar(&d, w, h, "photo.rotateRight", &json!({})).unwrap();
+    let mut sin = g.clone();
+    sin.develop.geometry = d.develop.geometry.clone();
+    let canales = a.len() / (wa * ha) as usize;
+    // cuánto cambia de media un píxel, en niveles de 65.535
+    let lejos = |d: &Develop, nombre: &str| {
+        let (wb, hb, b) = exportar(&s, d, nombre);
+        assert_eq!((wb, hb), (ha, wa));
+        let (wa, ha) = (wa as usize, ha as usize);
+        let mut suma = 0f64;
+        for y in 0..ha {
+            for x in 0..wa {
+                for c in 0..canales {
+                    let (p, q) = (a[(y * wa + x) * canales + c], b[(x * ha + (ha - 1 - y)) * canales + c]);
+                    suma += f64::from(p.abs_diff(q));
+                }
+            }
+        }
+        suma / a.len() as f64
+    };
+    let (con, sin) = (lejos(&g, "t076_girada.tif"), lejos(&sin, "t076_sin.tif"));
+    println!("{con:.2} niveles de media; sin girar la geometría, {sin:.0}");
+    assert!(con < 5.0 && sin > 1000.0, "{con:.2} niveles de media; sin girar la geometría, {sin:.0}");
+}
+
+/// Los mismos campos, con los números a 1e-6.
+fn casi(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => (x.as_f64().unwrap() - y.as_f64().unwrap()).abs() < 1e-6,
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| casi(a, b)),
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, a)| y.get(k).is_some_and(|b| casi(a, b)))
+        }
+        _ => a == b,
+    }
 }
 
 /// Las proporciones que añade CedarLabs (T049): el recorte más grande que cabe, a lo ancho en una foto apaisada y a lo alto

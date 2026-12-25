@@ -9,15 +9,10 @@ fn oraculo() -> Value {
     serde_json::from_str(&std::fs::read_to_string(&p).expect("la tabla del oráculo")).expect("json")
 }
 
-/// El commit de Lightcraft con el que se escribió la tabla es el que fija `Cargo.lock`: si se sube Lightcraft, la tabla se
-/// regenera con su generador.
+/// El commit de Lightcraft con el que se escribió la tabla es el del oráculo, que no se regenera al subir Lightcraft (T073).
 #[test]
-fn la_tabla_es_del_lightcraft_fijado() {
-    let lock =
-        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock")).unwrap();
-    let t = oraculo();
-    let sha = t["lightcraft"].as_str().unwrap();
-    assert!(lock.contains(&format!("lightcraft?rev={sha}#{sha}")), "la tabla es de {sha} y Cargo.lock fija otro");
+fn la_tabla_es_la_del_oraculo() {
+    assert_eq!(oraculo()["lightcraft"], cedar_develop::ORACULO_REV);
 }
 
 #[test]

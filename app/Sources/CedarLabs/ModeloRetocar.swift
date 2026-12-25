@@ -18,10 +18,13 @@ extension Modelo {
         buscandoMotas = false
         motasDescartadas = []
         if herramientaRetocar {
-            (cuentagotasBase, cuentagotasGris, herramientaRecorte) = (false, false, false)
+            (cuentagotas, ajusteEnFoto, herramientaRecorte) = (nil, nil, false)
+            dibujarMascara(nil)
+            herramientaLineas = false
             marcasRetoque = true
             retoquesAlDia()
         }
+        manosAlDia()
     }
 
     /// Pone al día lo que se marca en la foto con el documento de ahora: dónde están sus retoques y, si se ha buscado, qué
@@ -162,7 +165,7 @@ extension Modelo {
 extension Darkroom {
     /// Con la herramienta de retocar abierta: las marcas y los gestos. Mirando el «antes» o comparando, no se retoca.
     var capaRetoque: LienzoVisor.CapaRetoque? {
-        guard m.herramientaRetocar, !m.herramientaRecorte, !m.cuentagotasBase, !m.cuentagotasGris, !m.mostrandoAntes else { return nil }
+        guard m.herramientaRetocar, !m.herramientaRecorte, m.cuentagotas == nil, !m.mostrandoAntes else { return nil }
         let m = self.m
         return LienzoVisor.CapaRetoque(
             dibujo: .init(propuestas: m.marcasRetoque ? m.motas : [], retoques: m.marcasRetoque ? m.retoques : [],
@@ -205,6 +208,11 @@ struct SeccionRetocar: View {
                 deslizador("Tamaño a mano", $m.tamanoRetoque, 0.1...5,
                            String(format: "%.1f %%", m.tamanoRetoque).replacingOccurrences(of: ".", with: ","))
                 Toggle("Ver las marcas", isOn: $m.marcasRetoque)
+                Toggle("Ver las motas en blanco (A)", isOn: $m.verMotas)
+                    .help("La foto en negro y en blanco lo pequeño que destaca de lo de alrededor: motas, pelusas y arañazos.")
+                if m.verMotas {
+                    deslizador("Cuánto se ve", $m.sensibilidadVistaMotas, 0...100, "\(Int(m.sensibilidadVistaMotas.rounded()))")
+                }
                 Text("Clic en una mota: la quita. Arrastrar: quita lo que pintas. ⌥ y clic en una marca: descarta la propuesta o borra el retoque.")
                     .font(.caption).foregroundStyle(.secondary)
                 if !m.retoques.isEmpty {

@@ -100,7 +100,18 @@ La frontera entre el motor (Rust) y la app (Swift): una API C escrita a mano (DT
   Avanzada actúan el rango, luces, sombras, blancos, negros, desvanecido y brillo suave; en Simple, Lightcraft los ignora.
   Sin conversión (un digital, una diapositiva), `CEDAR_ERR_INVALID_EDIT`.
 - `cedar_develop_with_neutral_develop(doc, &out, &err)`: el revelado por defecto con la misma interpretación (material,
-  medidas, modo de la conversión, perfil asignado): «Restablecer» en 0.2.
+  medidas, modo de la conversión, perfil asignado): «Restablecer» en 0.2. Pasa al proceso de las fotos nuevas.
+- `cedar_develop_with_current_process(doc, &out, &err)` (T094, DT129): los mismos ajustes con el proceso de las fotos nuevas; uno que
+  ya lo tiene sale igual. `cedar_develop_look_json` dice si es de antes (`procesoDeAntes`) y si con él el mezclador llega al blanco y
+  negro (`mezcladorEnBn`); el inspector, qué controles no actúan ahí nunca con el nuevo (`nuncaEnBn`).
+- `cedar_session_shot_json(s, info_json, &out, &err)` recibe desde T018 (DT145) lo que se ha escrito a mano de la foto (`title`, `caption`, `captured`, `camera`, `lens`, `artist` y
+  `copyright`, los que haya; NULL, nada), que manda sobre lo del fichero. Un campo que no conoce, `CEDAR_ERR_INVALID_ARGUMENT`; una fecha que no existe o un texto que no cabe, un error que lo dice. La biblioteca
+  los guarda con `{"op":"set_info","infos":[{"id","info"}]}`, todo o nada, y los devuelve en `info` de cada fotograma (`{}`, nada).
+- `cedar_session_shot_json` lleva además (T098, DT131) `ajustes_camara` (`[{menu, nombre, valor}]`, vacío si no es una Fujifilm) y
+  `receta` (`{id, nombre, cambia: [{nombre, valor, ficha}]}` o `null`).
+- `cedar_session_crop_to_frame(s, doc, &out, &err)` (T097, DT130): el fotograma de 35 mm del escaneo de un negativo con margen:
+  `{"doc", "reason"}`, con el recorte, el giro y el negativo medido dentro. Si no se ve con seguridad, el mismo documento y `sin_base`,
+  `sin_borde` o `no_cuadra`. Otro material, `CEDAR_ERR_INVALID_EDIT`.
 - `cedar_develop_with_profile(doc, perfil, &out, &err)`: otro perfil de Lightcraft, con la misma intensidad (I13.2, DT028).
   Uno que no está en la lista, `CEDAR_ERR_INVALID_EDIT`, y también al validar un documento que lo traiga: Lightcraft lo
   pintaría como el de por defecto sin decirlo.
@@ -109,12 +120,16 @@ La frontera entre el motor (Rust) y la app (Swift): una API C escrita a mano (DT
 - `cedar_develop_look_json(doc, &out, &err)`: `{perfil, intensidad, tratamientoBn, bn, bnPorPerfil, mezclaBnNeutra}`: el
   interruptor, si se revela en blanco y negro (por él o por el perfil, con la regla de Lightcraft), si lo pone el perfil, y
   si la mezcla B/N que se revela (la del documento más la del perfil) está a cero.
-- `cedar_develop_groups_json(&out, &err)`: los 22 grupos de copiar ajustes, en el orden de Lightcraft:
+- `cedar_develop_interpretation_json(doc, &out, &err)`: `{material, asignado, avanzado}` (`asignado` es `null` si el original se
+  lee con el perfil del fichero). **Los documentos se leen una vez**: el puente recuerda los seis últimos por su texto exacto, y
+  pasar el mismo en varias llamadas seguidas no lo vuelve a leer (T071).
+- `cedar_develop_groups_json(&out, &err)`: los 23 grupos de copiar ajustes, en el orden de Lightcraft:
   `[{id, nombre, porDefecto}]` (`id` es el de `SettingsGroup` en su JSON, `nombre` en español; I13.2, DT031).
 - `cedar_develop_paste(dst, src, grupos, &out, &conversion_sin_pegar, &err)`: pega en `dst` los grupos de `src` (una lista
   JSON de ids), los dos de 0.2. Lo de esos grupos sale como en `src`, campo a campo; lo demás, como estaba. Con
-  `negative`, la interpretación viaja si los materiales son iguales, con el perfil asignado de `dst`; si no, no viaja y
-  `conversion_sin_pegar` es `true`. Un id desconocido o un documento de 0.1, `CEDAR_ERR_INVALID_EDIT`.
+  `convertNegative` viaja la conversión del negativo y con `negativeMeasurement` lo medido en él (en una diapositiva, el velo), si los
+  materiales son iguales, siempre con el perfil asignado de `dst`; si no, no viajan y `conversion_sin_pegar` es `true`. `negative`,
+  el de las recetas de antes, es los dos (T095, DT136). Un id desconocido o un documento de 0.1, `CEDAR_ERR_INVALID_EDIT`.
 - `cedar_develop_paste_at(dst, src, grupos, cantidad, &out, &conversion_sin_pegar, &err)` (I13.4, X9, DT043): como
   `cedar_develop_paste`, al `cantidad` por ciento (0–200), para una receta propia con cantidad. Al 100 %, lo mismo que pegar;
   al 0 %, `dst`; en medio, la composición de Lightcraft (`Preset::apply_on`) de lo que dejaría pegar, con las máscaras de
@@ -125,6 +140,36 @@ La frontera entre el motor (Rust) y la app (Swift): una API C escrita a mano (DT
   `crop.reset`, `photo.rotateLeft/Right`, `photo.flipHorizontal/Vertical`) y sus parámetros en JSON, los de Lightcraft
   (coordenadas de 0 a 1 en el marco enderezado); `ancho` y `alto`, los del original sin orientar. Lo que Lightcraft
   rechazaría, `CEDAR_ERR_INVALID_EDIT`.
+- `cedar_develop_mask(edit, ancho, alto, elegida, orden, parametros, &out, &out_elegida, &err)` (T069, DT094): `edit` (de 0.2)
+  con una orden de máscaras de Lightcraft (`mask.add`, `mask.adjust`, `mask.brushStroke`…: `mascaras::ORDENES`) y sus
+  parámetros en JSON. `elegida` es el número de la máscara elegida o −1, y `out_elegida`, la de después. Lo que Lightcraft
+  rechazaría y las selecciones por modelo, `CEDAR_ERR_INVALID_EDIT`, sin cambiar ninguna de las dos salidas.
+- `cedar_develop_mask_controls_json(material, &out, &err)`: los deslizadores de una máscara que mueven algo en ese material,
+  con los campos de los controles del inspector; su `id` es `mascara.` y el campo de `values` en `mask.adjust`.
+- `cedar_develop_masks_json(edit, &out, &err)`: las máscaras del documento para la lista de la app (nombre, visible, partes y
+  el valor de cada deslizador), sin los trazos de los pinceles.
+- `cedar_develop_masks_view_json(edit, w, h, &out, &err)`, `cedar_develop_mask_hit_json(edit, w, h, active, x, y, view_w,
+  view_h, tolerance, &out, &err)` y `cedar_develop_mask_drag(edit, w, h, active, gesture, &out, &out_active, &err)` (T069, M3): lo
+  que se dibuja de cada máscara sobre la foto (asas y líneas), lo que coge un clic y lo que deja un arrastre, con los puntos en
+  la vista del revelado recortado (0–1 desde arriba a la izquierda). `edit` es el de antes del gesto en cada paso. Con `fino` en
+  el gesto (las flechas), el arrastre sale del sitio exacto del asa y una elipse casi redonda no se hace un círculo.
+- `cedar_develop_mask_paint(edit, w, h, active, stroke, &out, &out_active, &err)` y `cedar_develop_brush_radius(edit, w, h,
+  &out, &err)` (T069, M4): un trazo del pincel por `points` de la vista, con lo demás de `mask.brushStroke`, `name` para la
+  máscara nueva y `op` para pintar en otra parte de la elegida; y lo que mide en la vista, en anchos de ella, el radio de un
+  pincel de tamaño 1. `edit` es el de antes del trazo en cada paso.
+- `cedar_develop_mask_range(edit, mask, part, field, value, &out, &err)` y `cedar_session_pick_range(s, edit, active, x, y,
+  params, &out, &out_active, &err)` (T069, M5): un deslizador de un rango (`desde`, `hasta`, `suavidad` o `amplitud`, de 0 a
+  100), y el cuentagotas: el color del punto de la vista, en la `parte` de la elegida, en otra nueva (`op`) o en una máscara
+  nueva (`name`), de `clase` `luminanceRange` o `colorRange`; `suma` añade a lo que hay. En la lista de máscaras, cada parte
+  que es un rango trae sus valores en `rango`.
+- `cedar_session_render_mask(s, edit, mask, colour, max_side, cancel, &out, &err)` (T069, M3; `colour`, T071: 0 rojo, 1 verde, 2 azul, 3 amarillo, 4 blanco): la vista de 8 bits con esa máscara pintada encima,
+  con la cobertura que usa el revelado. No cambia el histograma de la sesión.
+- `cedar_session_render_control(s, edit, control, max_side, cancel, &out, &err)` (T088): la vista de 8 bits que ayuda a mover ese
+  control, la de Lightcraft al arrastrarlo con ⌥: en los de la luz, cada canal que llega a 255 sobre negro, o el que baja a 0 sobre
+  blanco; en los de enfoque y ruido, lo que miran. Los que tienen una llevan `"vista": true` en el inspector; con otro,
+  `CEDAR_ERR_INVALID_EDIT`. No toca el histograma.
+- `cedar_session_render_spots(s, edit, sensitivity, max_side, cancel, &out, &err)` (T088): las motas en blanco sobre negro;
+  `sensitivity`, de 0 a 100. No toca el histograma.
 - `cedar_develop_crop_aspects_json(&out, &err)`: las proporciones con nombre, las 10 de su panel en su orden y
   detrás 8 de CedarLabs (T049), `[{id, nombre, grupo}]` (`id`, lo que se pasa como `aspect` a `crop.aspect`; `grupo`, el
   apartado del menú, vacío en las dos que van sueltas).
@@ -142,6 +187,14 @@ La frontera entre el motor (Rust) y la app (Swift): una API C escrita a mano (DT
   control, `CEDAR_ERR_INVALID_EDIT`) y
   `develop.merge` (sólo `{"settings": {"geometry": {"constrain_crop": b}}}`). Con «Restringir al recorte», las dos reencajan el
   recorte, como el `set_develop` de Lightcraft.
+- La perspectiva guiada (T034, DT106): `cedar_develop_crop` acepta `geometry.guides`
+  (`{"guides": [[x0, y0, x1, y1], …], "add": b}`, la orden de Lightcraft, en sus coordenadas). Para la app, en las de la vista
+  del revelado recortado (0–1 desde arriba a la izquierda): `cedar_develop_guides_view_json(edit, ancho, alto, &out, &err)`,
+  `[[[x, y], [x, y]], …]`, con un extremo a `null` si la perspectiva no lo coloca; `cedar_develop_guide_hit_json(edit, ancho,
+  alto, x, y, lienzo_ancho, lienzo_alto, tolerancia, &out, &err)`, lo que coge un clic, `{"linea": i, "extremo": 0 | 1 | null}`
+  o `null`; y `cedar_develop_guide(edit, ancho, alto, gesto, &out, &err)`, el documento tras `{"dibujar": [[x, y], [x, y]]}`
+  (que pone a cero el ángulo del recorte, `geometry.vertical`, `geometry.horizontal` y `geometry.rotate`),
+  `{"mover": {"linea": i, "extremo": e}, "a": [x, y]}` o `{"quitar": i}`; otro gesto, `CEDAR_ERR_INVALID_EDIT`.
 - `cedar_session_auto_straighten(s, edit, &out, &err)` (I13.5, G4, DT048): el «Auto» del ángulo de Lightcraft
   (`crop.autoStraighten`) sobre la fuente de `edit` (de 0.2) reducida a 2560 px: `{doc, angle}`, el documento enderezado (como
   `crop.straighten`) y el ángulo, o `angle: null` y el documento igual si no hay líneas dominantes (nunca más de 5°).
@@ -160,7 +213,7 @@ La frontera entre el motor (Rust) y la app (Swift): una API C escrita a mano (DT
   recorte de `ancho` × `alto`, `[[[u, v], …], …]` con `u` y `v` de 0 a 1 en el recorte; `orientacion` (0–3) refleja el
   triángulo y la espiral. Un id desconocido, `CEDAR_ERR_INVALID_EDIT`.
 - `cedar_develop_camera_recipes_json(&out, &err)`: las recetas de cámara (T050, DT076): `[{id, nombre, preset, camara, resumen, probada, ajustes: [{menu, nombre, valor}], notas}]`. `preset` es el id que recibe `cedar_develop_with_preset`.
-- `cedar_develop_lightroom_read(ruta, &out, &err)`: lee un preset de Lightroom o Camera Raw (T047, DT077): `{nombre, grupo, ajustes, perdido}`. `ajustes` es un texto JSON, el que recibe `cedar_develop_with_settings`; `perdido`, lo que no se trae.
+- `cedar_develop_lightroom_read(ruta, &out, &err)`: lee un preset de Lightroom o Camera Raw (T047, DT077): `{nombre, grupo, ajustes, perdido, deMascara}`. `ajustes` es un texto JSON, el que recibe `cedar_develop_with_settings`; `perdido`, lo que no se trae. Con `deMascara` (T071, DT144) son los de una máscara, `{ajuste: valor}` como los guarda la biblioteca.
 - `cedar_develop_with_settings(doc, ajustes, cantidad, &out, &err)`: `doc` con esos ajustes, como un preset. Lo que es de la foto (negativo, recorte, máscaras) da `CEDAR_ERR_INVALID_EDIT`.
 - `cedar_develop_lightroom_write(nombre, grupo, doc, preset, ajustes, &out, &err)`: escribe un `.xmp`: `{xmp, noCaben}`. Una fuente y sólo una de las tres; las otras, NULL.
 - `cedar_develop_presets_json(&out, &err)`: los 41 presets de fábrica de Lightcraft, en su orden, y detrás los de CedarLabs:
@@ -207,7 +260,8 @@ La petición: `items` (cada una con `source`, la ruta del original, y `document`
 (los parámetros de una receta de exportación) y, opcionales, `conflict` (`unique`, por defecto; `overwrite`; `skip`),
 `protect` (originales sobre los que no escribir además de los del lote), `lanes` (de 1 a 4; sin él, núcleos / 4) y, desde
 X8, `now` (la hora local del lote en ISO 8601, para `{date}` y `{hour}` en la subcarpeta; sin él, la del reloj al empezar) y
-`film` en cada foto (`roll`, `frame`, `emulsion`: su carrete, para `{carrete}`, `{fotograma}` y `{emulsion}`). `dir` es
+`film` en cada foto (`roll`, `frame`, `emulsion`: su carrete, para `{carrete}`, `{fotograma}` y `{emulsion}`) e `info` (desde
+T018, lo escrito a mano de ella, como en `cedar_session_shot_json`: va en su fichero y en su nombre). `dir` es
 opcional si la receta exporta junto al original (`destinationMode: sameAsOriginal`); sin él y sin eso, `CEDAR_ERR_INVALID_EDIT`.
 El nombre y la subcarpeta de cada fichero salen de la receta (`naming`, `startNumber`, `subfolder`). El
 informe trae una entrada por foto y en su orden (`source` y una de `exported`, con el informe de una exportación suelta;
@@ -218,7 +272,8 @@ admite, `CEDAR_ERR_INVALID_EDIT`, sin escribir nada. Cancelar no empieza ni escr
 
 **La forma completa de una receta** (desde 0.2, I13.4, X6): `cedar_export_recipe_complete(receta_json, &completa_json, &err)`
 la lee como la lee una exportación y la devuelve con todas sus claves (`format`, `quality` o `bitDepth`, `colorSpace`,
-`longEdge: 0` o `resize`, `dontEnlarge`, `sharpen`, `sharpenAmount`, `metadata`, `removeLocation` y `rights` si la lleva). Es
+`longEdge: 0` o `resize`, `dontEnlarge`, `sharpen`, `sharpenAmount`, `metadata`, `removeLocation`, y `rights` y
+`grayIfNeutral` si los lleva: con ésta, una foto sin color sale en un canal, y el informe dice «Gris (…)» en `profile`). Es
 la que escribe la biblioteca y la que edita la hoja de exportar: exportar con la mínima y con la completa da los mismos bytes,
 y completar la completa la deja igual. Un JSON mal formado da `CEDAR_ERR_INVALID_ARGUMENT`; una receta que el motor no admite
 (PNG, una clave desconocida), `CEDAR_ERR_INVALID_EDIT`.
@@ -252,5 +307,10 @@ asignar, convertir, sus errores y el recuento de fuera de gama; el lote: su info
 - Las favoritas (desde el esquema 6, I13.4, X9, DT043): `set_recipe_favorite` (`id`, `favorite`; devuelve la receta, que
   trae `favorite`), `favorite_presets` (los ids `lc.…` en el orden de la lista de fábrica) y `set_preset_favorite` (`id`,
   `favorite`; devuelve los favoritos; un id que no es de un preset de fábrica es un error).
+- `cedar_library_open` revisa la biblioteca antes de escribir en ella (T090, DT121): una dañada, o que no es una biblioteca, da
+  `CEDAR_ERR_LIBRARY_DAMAGED` (11) y se queda como estaba.
+- `cedar_library_file_request(path, request_json, &out_response_json, &err)`: lo que se le pide sin abrirla. `copies` (las
+  copias que se pueden recuperar), `copy_if_due` (la de hoy; su ruta, o `null`), `restore` (`copy`) y `start_over`; estas dos, con
+  la biblioteca cerrada, y devuelven dónde ha quedado la apartada.
 - Las funciones de 0.1 (`cedar_library_add`, `_photos_json`, `_save_edit`, `_load_edit`, `_verify`, `_remove`) ya no existen:
   la app y la frontera se cambiaron a la vez, y la cabecera vigilada (`la_cabecera_coincide_con_el_codigo`) lo refleja.

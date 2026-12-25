@@ -119,8 +119,11 @@ fn main() {
         };
         testigo("al empezar");
         let t0 = Instant::now();
-        let mut vistas = 0;
+        let (mut vistas, mut todas) = (0, Vec::new());
         for (sec, fichas) in inspector::secciones(Material::Digital) {
+            if fichas.is_empty() {
+                continue; // la de los colores cogidos (T081): sin elegir uno, no tiene controles
+            }
             let (mut ms, mut h) = (Vec::new(), Vec::new());
             let ts = Instant::now();
             for f in fichas {
@@ -138,6 +141,7 @@ fn main() {
                 paso(&Develop::neutral(), &mut Vec::new(), &mut Vec::new());
                 vistas += 11;
             }
+            todas.extend_from_slice(&ms);
             println!(
                 "{}: {} vistas en {:.1} s · vista p50 {:.1} ms (p95 {:.1}) · histograma p50 {:.1} ms · GPU {:?}",
                 sec.id,
@@ -150,6 +154,8 @@ fn main() {
             );
         }
         println!("{vistas} vistas en {:.1} s; GPU {} vistas", t0.elapsed().as_secs_f64(), s.stats().gpu_renders);
+        let (p50, p95, p99) = (pct(&mut todas, 0.5), pct(&mut todas, 0.95), pct(&mut todas, 0.99));
+        println!("todas: p50 {p50:.2} ms, p95 {p95:.2} ms, p99 {p99:.2} ms, la peor {:.2} ms", pct(&mut todas, 1.0));
         testigo("al acabar");
         return;
     }
@@ -199,7 +205,7 @@ fn main() {
     };
     for (id, desde, paso) in lista {
         let id = id.as_str();
-        let (mut ms, mut hs) = (Vec::new(), Vec::new());
+        let (mut ms, mut hs, mut marcas) = (Vec::new(), Vec::new(), Vec::new());
         for i in 0..20 {
             d.set(id, desde + paso * i as f64).unwrap();
             let doc = Document::from(d.clone());
@@ -214,6 +220,7 @@ fn main() {
                 s.render(&doc, vista, &no).unwrap();
                 ms.push(t.elapsed().as_secs_f64() * 1e3);
             }
+            marcas.push(s.stats().last_view_ms.map_or(0.0, |v| v.overlay));
             if paralelo {
                 hs.push(0.0);
             } else if !sin_hist {
@@ -226,10 +233,11 @@ fn main() {
         }
         let primero = ms[0];
         println!(
-            "{id}: primer paso {:.1} ms; render p50 {:.1} ms, p95 {:.1} ms; histograma después, p95 {:.2} ms (20 pasos; GPU {} vistas, {:?})",
+            "{id}: primer paso {:.1} ms; render p50 {:.1} ms, p95 {:.1} ms (la marca, p50 {:.1}); histograma después, p95 {:.2} ms (20 pasos; GPU {} vistas, {:?})",
             primero,
             pct(&mut ms.clone(), 0.5),
             pct(&mut ms, 0.95),
+            pct(&mut marcas, 0.5),
             pct(&mut hs, 0.95),
             s.stats().gpu_renders,
             s.stats().gpu_fallback

@@ -53,8 +53,10 @@ struct SeguirElegido: View {
 /// (⇧, diez); ↑ y ↓ pasan al de encima o al de debajo, y Esc o un clic en la foto lo sueltan. Sin ninguno elegido, ← y →
 /// siguen siendo la foto anterior y la siguiente.
 extension Modelo {
-    /// Los dos deslizadores que no son controles del motor: la cantidad del preset y el ángulo del recorte.
+    /// Los deslizadores que no son controles del motor: la cantidad del preset, el ángulo del recorte y `idBalance`.
     static let idCantidad = "preset.cantidad", idAngulo = "recorte.angulo"
+    /// Las asas del recorte (T030) y de las máscaras (T069): no son una fila del inspector, pero una flecha en ellas también es una pulsación.
+    static let idAsa = "recorte.asa", idAsaMascara = "asa.mascara"
     static let ayudaFlechas = "Un clic lo elige: ← y → lo mueven un paso (⇧, diez), ↑ y ↓ cambian de control y Esc lo suelta."
 
     /// Una pulsación de ← o →: lo que había antes, para dejar un solo paso de deshacer aunque la tecla se mantenga.
@@ -77,7 +79,13 @@ extension Modelo {
         acabarPulsacion()
         if let a = controlElegido { marca(a).elegido = false }
         controlElegido = id
-        if let id { marca(id).elegido = true }
+        if let id {
+            marca(id).elegido = true
+            asaElegida = nil
+            elegirAsaMascara(nil)
+            elegirLinea(nil)
+            elegirPuntoCurva(nil)
+        }
         if let v = monitorFlechas, id == nil {
             NSEvent.removeMonitor(v)
             monitorFlechas = nil
@@ -113,19 +121,32 @@ extension Modelo {
         } else {
             var v = w.contentView.flatMap { $0.hitTest($0.superview?.convert(p, from: nil) ?? p) }
             while let x = v, !(x is NSScrollView) { v = x.superview }
-            if (v as? NSScrollView)?.documentView is LienzoVisor { elegirControl(nil) }
+            if (v as? NSScrollView)?.documentView is LienzoVisor {
+                // Pintar no suelta el tamaño del pincel: se ajusta entre trazo y trazo.
+                if !(pintando && controlElegido.map(esDePincel) == true) { elegirControl(nil) }
+                // Si el clic coge otra, la elige el lienzo, que lo recibe después.
+                elegirAsaMascara(nil)
+                elegirPuntoCurva(nil)
+            }
         }
     }
 
     /// Los controles que se ven en el inspector, de arriba abajo: por donde pasan ↑ y ↓.
     var ajustablesVisibles: [String] {
         guard revelado != nil else { return [] }
-        func de(_ s: SeccionInspector) -> [String] {
-            guard desplegadas.contains(s.id) else { return [] }
-            return (s.controles.filter(\.esencial) + (masDesplegadas.contains(s.id) ? s.controles.filter { !$0.esencial } : [])).map(\.id)
+        func de(_ id: String, _ controles: [ControlInspector]) -> [String] {
+            guard desplegadas.contains(id) else { return [] }
+            return (controles.filter(\.esencial) + (masDesplegadas.contains(id) ? controles.filter { !$0.esencial } : [])).map(\.id)
         }
-        return secciones.filter(\.interpretacion).flatMap(de) + (vistaRecorte == nil ? [] : [Self.idAngulo])
-            + (presetVigente == nil ? [] : [Self.idCantidad]) + secciones.filter { !$0.interpretacion }.flatMap(de)
+        func de(_ s: SeccionInspector) -> [String] { de(s.id, s.controles) }
+        var ids: [String] = secciones.filter(\.interpretacion).flatMap { de($0) }
+        if vistaRecorte != nil { ids.append(Self.idAngulo) }
+        if pintando { ids += de(Self.seccionMascaras, Pincel.controles) }
+        if mascaraElegida != nil { ids += de(Self.seccionMascaras, controlesRangos) + de(Self.seccionMascaras, controlesMascara) }
+        if presetVigente != nil { ids.append(Self.idCantidad) }
+        return ids + secciones.filter { !$0.interpretacion }.flatMap { s in
+            s.id == Self.seccionPuntos ? de(s.id, controlesPunto) : (s.id == "color" && balanceVigente != nil && desplegadas.contains(s.id) ? [Self.idBalance] : []) + de(s)
+        }
     }
 
     /// Una tecla con un control elegido; devuelve si era suyo (y entonces no llega a nadie más).
@@ -155,6 +176,7 @@ extension Modelo {
         case 125: elegirVecino(1)
         case 126: elegirVecino(-1)
         case 53: elegirControl(nil)
+        case 51 where ControlInspector.esDePunto(id), 117 where ControlInspector.esDePunto(id): quitarColor()
         default:
             acabarPulsacion()
             return false
@@ -176,14 +198,20 @@ extension Modelo {
         switch id {
         case Self.idCantidad:
             if let p = presetVigente { previsualizarCantidad(min(max(p.cantidad.rounded() + pasos, 0), 200)) }
+        case Self.idBalance:
+            if let p = balanceVigente { previsualizarBalance(min(max(p.cantidad.rounded() + pasos, 0), 100)) }
         case Self.idAngulo:
             // Una décima de grado: a la mitad de tamaño de una foto de 35 mm a 3200 ppp, 4 píxeles de lado a lado.
             if let v = vistaRecorte { anguloRecorte(((v.angulo * 10).rounded() + pasos) / 10) }
         default:
             if let c = control(id) { previsualizar(c, enseñado: c.cuantizar(enseñado(c) + pasos * c.paso)) }
         }
-        // Si la tecla se suelta fuera de la app no llega su «arriba»: el paso se cierra solo. Más que la espera más larga de
-        // la repetición de macOS (unos 2 s), para no partir en dos una tecla mantenida.
+        cerrarPulsacionSola()
+    }
+
+    /// Si la tecla se suelta fuera de la app no llega su «arriba»: el paso se cierra solo. Más que la espera más larga de la
+    /// repetición de macOS (unos 2 s), para no partir en dos una tecla mantenida.
+    func cerrarPulsacionSola() {
         pulsacion?.cierre?.cancel()
         pulsacion?.cierre = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2.5))
@@ -191,7 +219,16 @@ extension Modelo {
         }
     }
 
-    private func control(_ id: String) -> ControlInspector? { secciones.lazy.flatMap(\.controles).first { $0.id == id } }
+    private func control(_ id: String) -> ControlInspector? { esDePincel(id) ? Pincel.controles.first { $0.id == id } : esDeMascara(id) ? (controlesRangos + controlesMascara).first { $0.id == id } : ControlInspector.esDePunto(id) ? controlesPunto.first { $0.id == id } : secciones.lazy.flatMap(\.controles).first { $0.id == id } }
+
+    /// Antes de cambiar de foto o de versión con una flecha aún apretada: lo hecho es de la que se deja, y se guarda en ella (el
+    /// 23-dic iba a la nueva). Sin paso de deshacer: los suyos se vacían al dejarla (DT008), y éste quedaba en el menú, sin efecto.
+    func dejarLaPulsacion() {
+        guard pulsacion != nil else { return }
+        undoManager?.disableUndoRegistration()
+        acabarPulsacion()
+        undoManager?.enableUndoRegistration()
+    }
 
     /// La tecla se soltó, o llega otra cosa: el paso de deshacer, y se guarda.
     func acabarPulsacion() {
@@ -200,7 +237,15 @@ extension Modelo {
         pulsacion = nil
         switch p.id {
         case Self.idCantidad: confirmarCantidad(desde: p.antes)
+        case Self.idBalance: confirmarBalance(desde: p.antes)
         case Self.idAngulo: terminarGestoRecorte()
+        case Self.idAsa:
+            teclaDeAsa = nil
+            terminarGestoRecorte()
+        case Self.idAsaMascara:
+            sitioAsaMascara = nil
+            terminarGestoMascara()
+        case Self.idCurva: confirmar(documento, desde: p.antes, nombre: canalCurva.paso)
         default: if let c = control(p.id) { confirmar(c, desde: p.antes) } else { confirmar(documento, desde: p.antes, nombre: p.id) }
         }
     }

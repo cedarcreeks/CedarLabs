@@ -82,6 +82,20 @@ pub fn profile(space: OutputSpace) -> &'static [u8] {
     P[i].get_or_init(|| build(space))
 }
 
+/// El perfil gris con la curva de un espacio: el mismo número, la misma luz que un gris de ese espacio (T012).
+pub fn gray_profile(space: OutputSpace) -> &'static [u8] {
+    static P: [OnceLock<Vec<u8>>; 5] = [const { OnceLock::new() }; 5];
+    let i = OutputSpace::ALL.iter().position(|s| *s == space).expect("los cinco espacios");
+    P[i].get_or_init(|| icc::gray_profile(&format!("Gris con la curva de {}", description(space)), curve(space)))
+}
+
+/// Los pesos de R, G y B en la luminancia de un espacio.
+pub fn luminance_weights(space: OutputSpace) -> [f64; 3] {
+    let y = colorants(space).map(|c| c[1]);
+    let suma: f64 = y.iter().sum();
+    y.map(|v| v / suma)
+}
+
 /// Tolerancia para reconocer un perfil estándar y exportar en su espacio: los primarios redondeados a s15Fixed16 y
 /// adaptados con otra Bradford (cada fabricante redondea distinto) se separan hasta ~2e-3 de los calculados. Y la curva,
 /// medida en 65 puntos de su dominio, como diferencia de valor lineal.

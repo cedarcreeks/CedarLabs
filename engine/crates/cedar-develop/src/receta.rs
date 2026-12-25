@@ -34,6 +34,7 @@ pub const RECIPE_PARAMS: &[&str] = &[
     "sharpenAmount",
     "metadata",
     "removeLocation",
+    "grayIfNeutral",
     "rights",
     "naming",
     "startNumber",
@@ -279,6 +280,7 @@ impl ExportSettings {
                 .unwrap_or_default(),
             metadata,
             remove_location,
+            gray_if_neutral: get("grayIfNeutral").map(|v| booleano("grayIfNeutral", v)).transpose()?.unwrap_or(false),
             rights,
         };
         Ok(Self { format, space, options, naming })
@@ -316,6 +318,10 @@ impl ExportSettings {
         o.insert("sharpenAmount".into(), valor(&self.options.sharpen_amount));
         o.insert("metadata".into(), valor(&self.options.metadata));
         o.insert("removeLocation".into(), self.options.remove_location.into());
+        // Es de CedarLabs, y sólo va si está puesta: una receta de antes se escribe igual.
+        if self.options.gray_if_neutral {
+            o.insert("grayIfNeutral".into(), true.into());
+        }
         if let Some(r) = &self.options.rights {
             o.insert("rights".into(), serde_json::to_value(r).unwrap_or_default());
         }

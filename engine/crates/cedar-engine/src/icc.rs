@@ -133,6 +133,8 @@ pub enum ColorSource {
     AssumedGraySrgbTrc,
     /// El fichero no trae perfil pero **declara** sRGB (el trozo `sRGB` de un PNG): se usa el perfil sRGB del motor.
     DeclaredSrgb,
+    /// Un RAW de cámara: no trae perfil, su color sale de los números del sensor (T067). El perfil es el de su copia.
+    CameraRaw,
 }
 
 impl ColorSource {
@@ -142,6 +144,7 @@ impl ColorSource {
             ColorSource::AssumedSrgb => "assumed-srgb",
             ColorSource::AssumedGraySrgbTrc => "assumed-gray-srgb-trc",
             ColorSource::DeclaredSrgb => "declared-srgb",
+            ColorSource::CameraRaw => "camera-raw",
         }
     }
 }
@@ -248,6 +251,14 @@ fn be_u16(b: &[u8], o: usize) -> Result<u16> {
         .map(|s| u16::from_be_bytes([s[0], s[1]]))
         .ok_or_else(|| Error::UnsupportedProfile("perfil truncado".into()))
 }
+/// `n` bytes desde `o`, si están: los tamaños de un perfil roto dicen cualquier cosa (T090).
+fn trozo<'a>(b: &'a [u8], o: usize, n: usize, que: &str) -> Result<&'a [u8]> {
+    o.checked_add(n).and_then(|fin| b.get(o..fin)).ok_or_else(|| Error::UnsupportedProfile(format!("{que}: truncada")))
+}
+/// El tipo de una etiqueta, sus cuatro primeros bytes.
+fn tipo(b: &[u8]) -> Result<&[u8]> {
+    trozo(b, 0, 4, "etiqueta")
+}
 fn s15f16(b: &[u8], o: usize) -> Result<f64> {
     Ok(be_u32(b, o)? as i32 as f64 / 65_536.0)
 }
@@ -299,7 +310,7 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed> {
             };
             let xyz = |s: &[u8; 4]| -> Result<[f64; 3]> {
                 let d = need(s)?;
-                if &d[..4] != b"XYZ " || d.len() < 20 {
+                if tipo(d)? != b"XYZ " || d.len() < 20 {
                     return Err(Error::UnsupportedProfile("etiqueta XYZ mal formada".into()));
                 }
                 Ok([s15f16(d, 8)?, s15f16(d, 12)?, s15f16(d, 16)?])
@@ -323,17 +334,16 @@ fn read_trc(d: &[u8]) -> Result<Trc> {
     if d.len() < 12 {
         return Err(Error::UnsupportedProfile("curva truncada".into()));
     }
-    match &d[..4] {
+    match tipo(d)? {
         b"curv" => {
             let n = be_u32(d, 8)? as usize;
             match n {
                 0 => Ok(Trc::Identity),
                 1 => Ok(Trc::Gamma(be_u16(d, 12)? as f64 / 256.0)),
                 _ => {
-                    let mut t = Vec::with_capacity(n);
-                    for i in 0..n {
-                        t.push(be_u16(d, 12 + 2 * i)? as f64 / 65_535.0);
-                    }
+                    let puntos = trozo(d, 12, n.saturating_mul(2), "curva")?;
+                    let t: Vec<f64> =
+                        puntos.as_chunks::<2>().0.iter().map(|&c| u16::from_be_bytes(c) as f64 / 65_535.0).collect();
                     if t.windows(2).any(|w| w[1] < w[0]) {
                         return Err(Error::UnsupportedProfile("curva de tono decreciente".into()));
                     }
@@ -365,10 +375,10 @@ fn read_trc(d: &[u8]) -> Result<Trc> {
 }
 
 fn read_text(d: &[u8]) -> Result<String> {
-    match &d[..4] {
+    match tipo(d)? {
         b"desc" => {
             let n = be_u32(d, 8)? as usize;
-            let s = d.get(12..12 + n).ok_or_else(|| Error::UnsupportedProfile("descripción truncada".into()))?;
+            let s = trozo(d, 12, n, "descripción")?;
             Ok(String::from_utf8_lossy(s).trim_end_matches('\0').to_string())
         }
         b"mluc" => {
@@ -378,11 +388,11 @@ fn read_text(d: &[u8]) -> Result<String> {
             }
             let len = be_u32(d, 16 + 4)? as usize;
             let off = be_u32(d, 16 + 8)? as usize;
-            let s = d.get(off..off + len).ok_or_else(|| Error::UnsupportedProfile("descripción truncada".into()))?;
+            let s = trozo(d, off, len, "descripción")?;
             let u: Vec<u16> = s.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
             Ok(String::from_utf16_lossy(&u).trim_end_matches('\0').to_string())
         }
-        b"text" => Ok(String::from_utf8_lossy(&d[8..]).trim_end_matches('\0').to_string()),
+        b"text" => Ok(String::from_utf8_lossy(d.get(8..).unwrap_or_default()).trim_end_matches('\0').to_string()),
         _ => Err(Error::UnsupportedProfile("descripción de tipo desconocido".into())),
     }
 }

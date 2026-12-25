@@ -91,12 +91,45 @@ extension Guion {
         exige(!m.cuentagotasGris && self.lienzo()?.cuentagotas == nil, "el cuentagotas del gris sigue activo tras elegir")
         hechos["gris_del_clic_igual_al_motor"] = igual
         await capturar("17_negativo_color")
-        // Seis pasos de deshacer (gris, medir, balance, aspecto, avanzada, película) vuelven al negativo recién medido.
-        for _ in 0..<6 { m.undoManager?.undo() }
-        exige(m.documento == inicial, "seis deshacer no vuelven al negativo color recién medido")
+        hechos["virado"] = await viradoT095(m)
+        // Ocho pasos de deshacer (los dos del virado, gris, medir, balance, aspecto, avanzada, película) vuelven al negativo recién medido.
+        for _ in 0..<8 { m.undoManager?.undo() }
+        exige(m.documento == inicial, "ocho deshacer no vuelven al negativo color recién medido")
         await miniaturasAlDia("negativo_color_b1", m)
         hechos["deshacer"] = m.documento == inicial
         paso("negativo_color_b1", hechos)
+    }
+
+    /// T095: el virado de la copia. El tono de las luces no actúa hasta que hay cantidad, y entonces cambia la foto; en «Simple», ninguno.
+    /// Deja dos pasos de deshacer.
+    private func viradoT095(_ m: Modelo) async -> Bool {
+        let copia = m.secciones.first { $0.id == "copia" }
+        guard let cantidad = copia?.controles.first(where: { $0.id == "negative.highlightAmount" }),
+              let tono = copia?.controles.first(where: { $0.id == "negative.highlightHue" }) else { exige(false, "T095: sin el virado de la copia"); return false }
+        (m.desplegadas, m.masDesplegadas) = (m.desplegadas.union(["copia"]), m.masDesplegadas.union(["copia"]))
+        await finDeEvento("T095, desplegar")
+        let apagado = !m.activo(tono) && m.activo(cantidad)
+        var cambia = true
+        for (c, v) in [(cantidad, 70.0), (tono, 220.0)] {
+            _ = await esperar { m.editada != nil }
+            let img = bytes(m.editada), doc = m.documento
+            m.previsualizar(c, enseñado: v)
+            m.confirmar(c, desde: doc)
+            await finDeEvento("T095, \(c.nombre)")
+            cambia = await esperar { m.editada != nil && self.bytes(m.editada) != img } != nil && cambia
+        }
+        let encendido = m.activo(tono)
+        exige(apagado && encendido && cambia, "T095: el tono apagado sin cantidad \(apagado), encendido con ella \(encendido), la foto cambia \(cambia)")
+        m.elegirControl(tono.id, traer: true)
+        await finDeEvento("T095, a la vista")
+        await capturar("95_virado_de_la_copia")
+        m.elegirControl(nil)
+        m.cambiarAvanzado(false)
+        await finDeEvento("T095, simple")
+        exige(!m.activo(tono) && !m.activo(cantidad), "T095: en «Simple» el virado parece que actúa")
+        m.undoManager?.undo()
+        await finDeEvento("T095, avanzada otra vez")
+        return apagado && encendido && cambia
     }
 
     /// T041: un negativo con el portanegativos dentro. Al elegir el material se mide entero y el panel avisa de que cogió algo

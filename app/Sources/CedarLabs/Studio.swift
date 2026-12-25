@@ -9,6 +9,18 @@ struct Studio: View {
     @Bindable var m: Modelo
 
     var body: some View {
+        ScrollViewReader { rejilla in
+            contenido.onChange(of: m.verEnRejilla) { _, p in
+                guard let p else { return }
+                rejilla.scrollTo(AnclaFoto(id: p.id))
+                // Otra vez en la vuelta siguiente: la primera a veces se queda corta y deja la foto a medias bajo el borde (medido el 24-dic:
+                // 7 de 80 con una y 0 de 80 con dos). Si ya está a la vista, no mueve nada.
+                DispatchQueue.main.async { rejilla.scrollTo(AnclaFoto(id: p.id)) }
+            }
+        }
+    }
+
+    private var contenido: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 HStack(alignment: .firstTextBaseline) {
@@ -23,12 +35,14 @@ struct Studio: View {
                         .help("Copia fotos de una Fujifilm X por la wifi de la cámara, con Fujilink. De la cámara sólo lee.")
                     Button("Importar…") { m.dialogoImportar() }.keyboardShortcut("o")
                 }
+                if !m.fotos.isEmpty { BarraFiltro(m: m) }
+                LetreroFaltan(m: m)
                 if m.fotos.isEmpty && m.carretes.isEmpty {
-                    Text("Todavía no hay fotos. Importa TIFF de 8 o 16 bits, JPEG o PNG: se guardan por referencia, sin copiarlos ni tocarlos.")
+                    Text("Todavía no hay fotos. Importa TIFF de 8 o 16 bits, JPEG, PNG o el RAW de una cámara: se guardan por referencia, sin copiarlos ni tocarlos.")
                         .foregroundStyle(.secondary)
                 }
                 ForEach(m.carretes) { c in SeccionCarrete(m: m, carrete: c) }
-                let sueltas = m.fotos(deCarrete: nil)
+                let sueltas = m.visibles(deCarrete: nil)
                 if !sueltas.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(m.carretes.isEmpty ? "Fotos" : "Sueltas").font(.headline)
@@ -49,8 +63,14 @@ struct Studio: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            // Lo ancha que es la rejilla: de ahí salen las columnas con las que ↑ y ↓ saben qué hay encima y debajo (T088).
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.width }, action: { m.anchoRejilla = $0 })
             .padding(24)
         }
+        // Encima, y no en su lugar: al volver, la rejilla sigue por donde iba.
+        .accessibilityHidden(!m.elegidasALaVista.isEmpty)
+        .overlay { if !m.elegidasALaVista.isEmpty { VistaElegidas(m: m) } }
         .onAppear { m.cargarMiniaturas() }
         .sheet(isPresented: Binding(get: { m.hojaCarrete != nil }, set: { if !$0 { m.hojaCarrete = nil } })) {
             HojaCarrete(m: m)
@@ -88,16 +108,20 @@ struct SeccionCarrete: View {
                 Spacer()
                 Menu {
                     Button("Elegir sus fotos") { Task { await m.elegirFotos(deCarrete: carrete.id) } }
-                        .disabled(m.fotos(deCarrete: carrete.id).isEmpty)
+                        .disabled(m.visibles(deCarrete: carrete.id).isEmpty)
+                    Button("Hoja de contactos…") { m.pedirHojaDeContactos(carrete) }
+                        .disabled(m.fotos(deCarrete: carrete.id).isEmpty || m.lote != nil)
                     Button("Editar el carrete…") { m.editarCarrete(carrete) }
                     Button("Borrar el carrete…", role: .destructive) { m.carreteABorrar = carrete }
                 } label: { Image(systemName: "ellipsis.circle") }
                     .menuStyle(.borderlessButton).fixedSize()
             }
             if let notas = carrete.notes { Text(notas).font(.callout).foregroundStyle(.secondary) }
-            let fotos = m.fotos(deCarrete: carrete.id)
-            if fotos.isEmpty {
+            let fotos = m.visibles(deCarrete: carrete.id), todas = m.fotos(deCarrete: carrete.id).count
+            if todas == 0 {
                 Text("Sin fotogramas todavía.").font(.callout).foregroundStyle(.tertiary)
+            } else if fotos.isEmpty {
+                Text(todas == 1 ? "Su foto no pasa el filtro." : "Ninguna de sus \(todas) fotos pasa el filtro.").font(.callout).foregroundStyle(.tertiary)
             } else {
                 RejillaFotos(m: m, fotos: fotos)
             }
@@ -108,12 +132,13 @@ struct SeccionCarrete: View {
 struct RejillaFotos: View {
     var m: Modelo
     let fotos: [Foto]
-    private let columnas = [GridItem(.adaptive(minimum: 200, maximum: 280), spacing: 14)]
 
     var body: some View {
-        LazyVGrid(columns: columnas, spacing: 14) {
-            ForEach(fotos) { f in
+        let columnas = [GridItem(.adaptive(minimum: m.tamanoMiniaturas, maximum: m.tamanoMiniaturas * 1.4), spacing: Modelo.huecoRejilla)]
+        LazyVGrid(columns: columnas, spacing: Modelo.huecoRejilla) {
+            ForEach(fotos, id: \.ancla) { f in
                 Miniatura(m: m, foto: f, grande: true)
+                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }, action: { if MedidaVistas.apunta { MedidaVistas.sitios[f.id] = $0 } })
                     .onTapGesture(count: 2) { Task { await m.pulsar(f.id, []); m.espacio = .darkroom } }
                     .onTapGesture {
                         let mods = NSEvent.modifierFlags  // los del clic: al llegar la tarea, ya podrían ser otros
@@ -174,8 +199,18 @@ struct Miniatura: View {
                 Tema.fondoVisor
                 if let img = m.miniaturas[foto.id] {
                     Image(decorative: img, scale: 1).resizable().aspectRatio(contentMode: .fit)
+                } else if m.faltan.contains(foto.id) {
+                    Image(systemName: "questionmark.folder").font(grande ? .title : .body).foregroundStyle(.white.opacity(0.6))
                 } else {
                     ProgressView().controlSize(.small)
+                }
+            }
+            .opacity(foto.flag == .descartada ? 0.35 : 1)
+            .overlay(alignment: .bottomLeading) { InsigniaMarcas(marcas: foto.marcas) }
+            .overlay(alignment: .topTrailing) {
+                if m.faltan.contains(foto.id), m.miniaturas[foto.id] != nil {
+                    Image(systemName: "questionmark.folder.fill").font(.caption).foregroundStyle(.white).padding(4)
+                        .background(.black.opacity(0.6), in: Circle()).padding(5).accessibilityHidden(true)
                 }
             }
             .aspectRatio(grande ? 1.4 : 1.5, contentMode: .fit)
@@ -189,7 +224,7 @@ struct Miniatura: View {
             }
         }
         .contentShape(Rectangle())
-        .accessibilityLabel(foto.nombre)
+        .accessibilityLabel([foto.nombre, foto.marcas.frase, m.faltan.contains(foto.id) ? "falta el original" : ""].filter { !$0.isEmpty }.joined(separator: ", "))
     }
 
     /// La activa, con el color de la marca; las demás elegidas, con él más tenue.
@@ -249,21 +284,28 @@ struct HojaVersion: View {
 struct Tira: View {
     var m: Modelo
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: 8) {
-                    ForEach(m.ordenStudio) { f in
-                        Miniatura(m: m, foto: f).frame(height: 72)
-                            .onTapGesture {
-                                let mods = NSEvent.modifierFlags
-                                Task { await m.pulsar(f.id, mods) }
-                            }
-                            .id(f.id)
-                    }
-                }
-                .padding(.horizontal, 10).padding(.vertical, 8)
+        HStack(spacing: 0) {
+            // Fuera de lo que se desplaza: al centrar la activa no se pierde de vista que hay un filtro.
+            if m.filtro.activo {
+                LetreroFiltro(m: m).padding(.horizontal, 12)
+                Divider()
             }
-            .onChange(of: m.seleccion) { _, id in withAnimation { proxy.scrollTo(id, anchor: .center) } }
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 8) {
+                        ForEach(m.ordenVisible) { f in
+                            Miniatura(m: m, foto: f).frame(height: 72)
+                                .onTapGesture {
+                                    let mods = NSEvent.modifierFlags
+                                    Task { await m.pulsar(f.id, mods) }
+                                }
+                                .id(f.id)
+                        }
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                }
+                .onChange(of: m.seleccion) { _, id in withAnimation { proxy.scrollTo(id, anchor: .center) } }
+            }
         }
         .frame(height: 90)
         .background(.bar)

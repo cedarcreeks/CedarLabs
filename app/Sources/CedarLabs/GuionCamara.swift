@@ -35,6 +35,12 @@ extension Guion {
         // La primera que se copia, del tamaño de una de verdad: tarda más en abrirse que las siguientes, y aun así entra la primera.
         ficheros[1] = .init(name: "DSCF8925.JPG", date: "20261222T190000", data: SampleCard.jpeg(6240, 4160, hue: 0.4),
                              thumbnail: SampleCard.jpeg(160, 120, hue: 0.4))
+        // El RAF de la tarjeta de muestra es sólo la cáscara de uno; aquí, el de prueba, que se abre (T067).
+        guard let junto = m.fotos.first(where: { $0.nombre == "srgb_q90.jpg" })?.path,
+              let numeros = try? Data(contentsOf: URL(fileURLWithPath: junto).deletingLastPathComponent().appendingPathComponent("xtrans.raf"))
+        else { return exige(false, "falta xtrans.raf junto a los originales del guion") }
+        let deMuestra = ficheros
+        for k in ficheros.keys where ficheros[k]?.name.hasSuffix(".RAF") == true { ficheros[k]?.data = [UInt8](numeros) }
         guard let c = SimulatedCamera(files: ficheros) else { return exige(false, "no arranca la cámara simulada") }
         defer { c.shutDown() }
         exige(m.camara.enlace == nil, "la cámara se preparó sin pedirla")
@@ -73,14 +79,15 @@ extension Guion {
         exige(pulsarPestana("Darkroom"), "la pestaña Darkroom no responde")
         await copia.value
         exige(await esperar(tope: 5) { m.espacio == .darkroom } != nil && v.phase == .ready, "al cambiar de pestaña: \(m.espacio), \(v.phase)")
-        exige(await esperar(tope: 20) { m.camara.entradas == 4 } != nil, "entraron \(m.camara.entradas) de 4: \(m.camara.fallos)")
+        exige(await esperar(tope: 20) { m.camara.entradas == 5 } != nil, "entraron \(m.camara.entradas) de 5: \(m.camara.fallos)")
         let dentro = m.fotos(deCarrete: carrete.id)
-        exige(m.fotos.count == habia + 4 && dentro.map(\.nombre) == fotos.compactMap { ficheros[$0]?.name },
+        let copiadas = [fotos[0], fotos[1], raw, fotos[2], fotos[3]]
+        exige(m.fotos.count == habia + 5 && dentro.map(\.nombre) == copiadas.compactMap { ficheros[$0]?.name },
               "en el carrete: \(dentro.map(\.nombre)); en la biblioteca, \(m.fotos.count - habia) más")
-        exige(m.camara.enLaCarpeta == 2 && m.camara.fallos.isEmpty, "RAW y vídeo: \(m.camara.enLaCarpeta), fallos \(m.camara.fallos)")
-        exige(zip(dentro, fotos).allSatisfy { f, h in (try? Data(contentsOf: URL(fileURLWithPath: f.path))) == ficheros[h].map { Data($0.data) } },
+        exige(m.camara.enLaCarpeta == 1 && m.camara.fallos.isEmpty, "vídeo: \(m.camara.enLaCarpeta), fallos \(m.camara.fallos)")
+        exige(zip(dentro, copiadas).allSatisfy { f, h in (try? Data(contentsOf: URL(fileURLWithPath: f.path))) == ficheros[h].map { Data($0.data) } },
               "una foto no es la de la cámara, byte a byte")
-        exige(m.camara.resumen == "4 en la biblioteca · 2 sólo en la carpeta (RAW o vídeo)", "el resumen dice «\(m.camara.resumen)»")
+        exige(m.camara.resumen == "5 en la biblioteca · 1 sólo en la carpeta (vídeo)", "el resumen dice «\(m.camara.resumen)»")
         try? await Task.sleep(for: .milliseconds(400))  // sólo para la imagen
         await capturar("59c_camara_en_otra_pestana")
         m.espacio = .fujilink
@@ -88,16 +95,23 @@ extension Guion {
         try? await Task.sleep(for: .milliseconds(400))
         await capturar("59b_camara_copiadas")
         // Repetir no duplica nada: ya están.
-        await v.copy(Array(fotos))
+        await v.copy(copiadas)
         await m.camara.cola?.value
-        exige(m.fotos.count == habia + 4 && m.camara.entradas == 4, "copiar otra vez las duplicó")
+        exige(m.fotos.count == habia + 5 && m.camara.entradas == 5, "copiar otra vez las duplicó")
         // Elegir una foto en la barra de la izquierda la enseña.
         m.elegirEnLaBarra(dentro.first?.id)
         exige(await esperar(tope: 5) { m.espacio == .darkroom && m.seleccion == dentro.first?.id } != nil, "la foto elegida en la barra no se ve: \(m.espacio)")
+        // El RAF se revela desde los números del sensor, derecho, y no desde el JPEG que lleva dentro (T067).
+        m.elegirEnLaBarra(dentro.count > 2 ? dentro[2].id : nil)
+        exige(await esperar(tope: 10) { m.seleccion == dentro[2].id && !m.cargando && m.editada != nil } != nil, "el RAF no se abre: \(m.aviso ?? "-")")
+        exige(m.info?.esRaw == true && m.info?.format == "RAF" && m.info?.width == 360 && m.info?.height == 240, "el RAF se lee como \(String(describing: m.info))")
+        exige((m.editada?.height ?? 0) > (m.editada?.width ?? 0), "el RAF no sale derecho: \(m.editada?.width ?? 0) × \(m.editada?.height ?? 0)")
+        try? await Task.sleep(for: .milliseconds(400))  // sólo para la imagen
+        await capturar("67_raf")
         m.dejarLaCamara()  // lo que hace cerrar la ventana de la app
         exige(await esperar(tope: 10) { v.phase == .idle && c.politeEnds == 1 } != nil, "al dejarla no se despidió: \(v.phase), \(c.politeEnds)")
         exige(c.violations.isEmpty, "a la cámara le llegó algo que no debía: \(c.violations)")
-        await dejarAMedias(m, v, ficheros, raw)
+        await dejarAMedias(m, v, deMuestra, raw)  // el de muestra pesa 6 MB: da tiempo a dejarlo a medias
         await miniaturasAlDia("camara_t059", m)
         paso("camara_t059", ["ordenes": c.orders.count, "carrete": dentro.map(\.nombre)])
     }
@@ -122,7 +136,7 @@ extension Guion {
         await copia.value
         let quedan = (FileManager.default.enumerator(at: carpeta, includingPropertiesForKeys: [.isRegularFileKey])?.allObjects as? [URL] ?? [])
             .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
-        exige(quedan.isEmpty && m.camara.enLaCarpeta == 2, "quedó algo a medias: \(quedan.map(\.lastPathComponent)), \(m.camara.enLaCarpeta)")
+        exige(quedan.isEmpty && m.camara.enLaCarpeta == 1, "quedó algo a medias: \(quedan.map(\.lastPathComponent)), \(m.camara.enLaCarpeta)")
         exige(c.violations.isEmpty, "a la cámara lenta le llegó algo que no debía: \(c.violations)")
     }
 }

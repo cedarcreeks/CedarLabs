@@ -10,6 +10,8 @@
 //! Lo que no se entiende se rechaza, nunca se ignora en silencio: un campo que Lightcraft no usa es un error, y un valor
 //! fuera del rango de su control también (Lightcraft lo recortaría sin decir nada).
 
+use std::collections::BTreeSet;
+
 use cedar_engine::edit::EditDocument;
 use cedar_engine::{Error, Result};
 use lightcraft_develop::{DevelopSettings, Negative, Treatment, WbMode, controls};
@@ -30,7 +32,20 @@ pub const COLOUR_PRESET: &str = "Standard";
 pub const DEFAULT_BORDER: f64 = 0.08;
 
 /// Los controles de la conversión que no tienen sentido en un negativo B/N (el positivo es gris).
-pub(crate) const COLOUR_ONLY: [&str; 3] = ["negative.temp", "negative.tint", "negative.saturation"];
+pub(crate) const COLOUR_ONLY: [&str; 12] = [
+    "negative.temp",
+    "negative.tint",
+    "negative.saturation",
+    "negative.separation",
+    "negative.highlightHue",
+    "negative.highlightAmount",
+    "negative.highlightReach",
+    "negative.midHue",
+    "negative.midAmount",
+    "negative.shadowHue",
+    "negative.shadowAmount",
+    "negative.shadowReach",
+];
 
 /// Un documento de edición.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +68,9 @@ pub struct Develop {
     pub schema: u32,
     pub interpretation: Interpretation,
     pub develop: DevelopSettings,
+    /// Las secciones del inspector apagadas (T083): `develop` guarda sus valores, pero no cuentan ([`crate::apagadas`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub sections_off: BTreeSet<String>,
 }
 
 /// Cómo se lee el escaneo antes de revelarlo (§8.1).
@@ -191,8 +209,8 @@ impl Material {
 }
 
 /// El material en que vale un control: `None`, en todos; `negative`, en los dos negativos (la conversión);
-/// `negative_colour`, sólo en un negativo color (temperatura, tinte y saturación de la conversión: el positivo de un B/N es
-/// gris).
+/// `negative_colour`, sólo en un negativo color (temperatura, tinte, saturación y virados de la conversión: el positivo de un B/N
+/// es gris).
 pub fn control_material(id: &str) -> Option<&'static str> {
     if COLOUR_ONLY.contains(&id) {
         Some("negative_colour")
@@ -305,11 +323,11 @@ fn check_negative(n: &Negative, color: bool) -> Result<()> {
     } else if n.preset != BW_PRESET {
         return err(format!("un negativo B/N se convierte con el preset «{BW_PRESET}», no con «{}»", n.preset));
     }
-    let ajustes = DevelopSettings { negative: n.clone(), ..DevelopSettings::default() };
+    let ajustes = DevelopSettings { negative: n.clone(), ..por_defecto() };
     for c in controls::CONTROLS.iter().filter(|c| c.id.starts_with("negative.")) {
         let v = controls::get(&ajustes, c.id).expect("cada control tiene su campo");
         check(c.id, v, c)?;
-        if !color && COLOUR_ONLY.contains(&c.id) && v != 0.0 {
+        if !color && COLOUR_ONLY.contains(&c.id) && v != c.default {
             return err(format!("{} = {v}: no aplica a un negativo B/N (el positivo es gris)", c.id));
         }
     }
@@ -388,10 +406,25 @@ pub fn colour_preset_name(id: &str) -> &str {
     if id == COLOUR_PRESET { "Estándar" } else { id }
 }
 
+/// El proceso de revelado con que nace una foto: el 28 de Lightcraft (T094, DT129). Subir de versión Lightcraft no lo cambia; pasar a
+/// uno nuevo se decide aparte. Una foto guardada con otro sigue en el suyo hasta que se restablece o se actualiza
+/// ([`Develop::with_current_process`]); ni pegar ni un preset lo cambian, como en Lightcraft.
+pub const PROCESO: lightcraft_develop::ProcessVersion = lightcraft_develop::Process::V28.version();
+
+/// Los ajustes por defecto de Lightcraft, con nuestro proceso ([`PROCESO`]) y no con el último suyo.
+pub fn por_defecto() -> DevelopSettings {
+    DevelopSettings { process: PROCESO, ..DevelopSettings::default() }
+}
+
 impl Develop {
     /// El documento neutro: material digital y los ajustes por defecto de Lightcraft (que devuelven la imagen tal cual).
     pub fn neutral() -> Self {
-        Develop { schema: SCHEMA_V2, interpretation: Interpretation::digital(), develop: DevelopSettings::default() }
+        Develop {
+            schema: SCHEMA_V2,
+            interpretation: Interpretation::digital(),
+            develop: por_defecto(),
+            sections_off: BTreeSet::new(),
+        }
     }
 
     /// Lee y valida un documento de esquema 2.
@@ -437,12 +470,13 @@ impl Develop {
             let v = controls::get(&self.develop, &id).expect("cada instancia tiene su campo");
             check(&id, v, c)?;
         }
-        Ok(())
+        crate::apagadas::comprobar(&self.sections_off)?;
+        crate::color_punto::comprobar(&self.develop)
     }
 
-    /// Los ajustes que recibe Lightcraft: el revelado con la conversión de la interpretación dentro.
+    /// Los ajustes que recibe Lightcraft: el revelado que se ve, con la conversión de la interpretación dentro.
     pub fn effective(&self) -> DevelopSettings {
-        let mut s = self.develop.clone();
+        let mut s = self.visible().into_owned().develop;
         if let Some(n) = &self.interpretation.negative {
             s.negative = n.clone();
         }
@@ -570,15 +604,16 @@ impl Develop {
     }
 
     /// El mismo documento con el revelado de Lightcraft por defecto: «Restablecer» deja la interpretación (material,
-    /// medidas, modo de la conversión, perfil asignado), que es del escaneo y no del revelado (A2).
+    /// medidas, modo de la conversión, perfil asignado), que es del escaneo y no del revelado (A2). Pasa al proceso actual, como en
+    /// Lightcraft: una foto sin tocar sale igual con uno y con otro (`tests/proceso.rs`).
     pub fn with_neutral_develop(&self) -> Develop {
-        Develop { develop: DevelopSettings::default(), ..self.clone() }
+        Develop { develop: por_defecto(), sections_off: BTreeSet::new(), ..self.clone() }
     }
 
     /// Si la foto no tiene aún un aspecto: de su revelado sólo se han tocado cosas de la foto (el encuadre, la óptica, los
     /// retoques o el ruido) y ningún color ni tono (T060).
     pub fn sin_aspecto(&self) -> bool {
-        let d = &self.develop;
+        let d = &self.visible().develop;
         let de_la_foto = DevelopSettings {
             version: d.version,
             process: d.process,
@@ -590,14 +625,28 @@ impl Develop {
             red_eye: d.red_eye.clone(),
             enhance: d.enhance.clone(),
             detail: d.detail,
-            ..DevelopSettings::default()
+            ..por_defecto()
         };
         *d == de_la_foto
     }
 
-    /// Si el revelado está por defecto (la interpretación puede ser cualquiera).
+    /// Si el revelado está por defecto, con el proceso que sea (la interpretación puede ser cualquiera).
     pub fn is_neutral_develop(&self) -> bool {
-        self.develop == DevelopSettings::default()
+        self.develop == DevelopSettings { process: self.develop.process, ..por_defecto() }
+    }
+
+    /// Si la foto se reveló con un proceso anterior al de las fotos nuevas (T094).
+    pub fn has_old_process(&self) -> bool {
+        self.develop.process.process() < PROCESO.process()
+    }
+
+    /// El mismo documento con el proceso de las fotos nuevas (`develop.updateProcess` de Lightcraft): los controles se quedan donde
+    /// están y la foto puede cambiar.
+    pub fn with_current_process(&self) -> Develop {
+        if !self.has_old_process() {
+            return self.clone();
+        }
+        Develop { develop: DevelopSettings { process: PROCESO, ..self.develop.clone() }, ..self.clone() }
     }
 
     /// El documento con otro perfil (`lc.vivid`…, de `inspector::PERFILES`), con la misma intensidad, como
@@ -639,11 +688,12 @@ impl Develop {
     /// actúan la saturación, la intensidad ni el tono y la saturación de la mezcla de color (`inspector::solo_color`).
     pub fn bw_mix_neutral(&self) -> bool {
         let s = self.effective();
-        lightcraft_pipeline::profiles::effective(&s).bw_mix.bands().iter().all(|v| *v == 0.0)
+        lightcraft_pipeline::profiles::effective(&s, &Default::default()).bw_mix.bands().iter().all(|v| *v == 0.0)
     }
 
     /// El perfil y el tratamiento, para la app: el perfil, su intensidad, el tratamiento elegido, si se revela en blanco y
-    /// negro, si es por el perfil (el interruptor no lo quita) y si la mezcla B/N está a cero.
+    /// negro, si es por el perfil (el interruptor no lo quita) y si la mezcla B/N está a cero. Y del proceso: si es de antes del de las
+    /// fotos nuevas, y si con él el mezclador de color llega al blanco y negro (T094).
     pub fn look_json(&self) -> String {
         let por_perfil = Develop {
             develop: DevelopSettings { treatment: Treatment::Color, ..self.develop.clone() },
@@ -656,6 +706,8 @@ impl Develop {
             "bn": self.renders_bw(),
             "bnPorPerfil": por_perfil.renders_bw(),
             "mezclaBnNeutra": self.bw_mix_neutral(),
+            "mezcladorEnBn": self.develop.process.process() < lightcraft_pipeline::REVISED_V18,
+            "procesoDeAntes": self.has_old_process(),
         })
         .to_string()
     }
@@ -686,7 +738,7 @@ impl Develop {
     pub fn get(&self, id: &str) -> Result<f64> {
         if id.starts_with("negative.") {
             let n = self.negative_of(id)?;
-            let ajustes = DevelopSettings { negative: n.clone(), ..DevelopSettings::default() };
+            let ajustes = DevelopSettings { negative: n.clone(), ..por_defecto() };
             return controls::get(&ajustes, id)
                 .ok_or_else(|| Error::InvalidEdit(format!("control desconocido «{id}»")));
         }
@@ -694,7 +746,7 @@ impl Develop {
     }
 
     /// Fija un control. Fuera de su rango es un error (no se recorta en silencio), y un control de la conversión que no
-    /// aplica al material, también.
+    /// aplica al material, también. Si su sección estaba apagada, se enciende.
     pub fn set(&mut self, id: &str, v: f64) -> Result<()> {
         let c = controls::find(id)
             .or_else(|| controls::indexed_instances(&self.develop).into_iter().find(|(i, _)| i == id).map(|(_, c)| c))
@@ -705,7 +757,7 @@ impl Develop {
             if self.interpretation.material == Material::NegativeBw && COLOUR_ONLY.contains(&id) {
                 return Err(Error::InvalidEdit(format!("«{id}» no aplica a un negativo B/N (el positivo es gris)")));
             }
-            let mut ajustes = DevelopSettings { negative: n.clone(), ..DevelopSettings::default() };
+            let mut ajustes = DevelopSettings { negative: n.clone(), ..por_defecto() };
             if !controls::set(&mut ajustes, id, v) {
                 return Err(Error::InvalidEdit(format!("control desconocido «{id}»")));
             }
@@ -725,6 +777,9 @@ impl Develop {
         }
         if balance {
             self.develop.wb.mode = WbMode::Custom;
+        }
+        if let Some(s) = crate::apagadas::seccion_de(id) {
+            self.sections_off.remove(s);
         }
         Ok(())
     }
@@ -845,8 +900,9 @@ mod tests {
                 Some(m) => panic!("{id}: material «{m}»"),
             }
         }
-        // Con la tabla de Lightcraft fijada (8bafed2): si cambia, se mira qué controles nuevos hay y en qué material.
-        let esperado = [("negative", 10), ("negative_colour", 3), ("todos", 135)];
+        // Con la tabla de Lightcraft fijada: si cambia, se mira qué controles nuevos hay y en qué material. La 0.24 trajo 11 de la
+        // conversión del negativo: las dos caídas de la copia y nueve de su color (T095).
+        let esperado = [("negative", 12), ("negative_colour", 12), ("todos", 135)];
         assert_eq!(cuantos, esperado.into_iter().collect(), "{cuantos:?}");
         assert_eq!(Material::parse("negative_bw").unwrap(), Material::NegativeBw);
         assert_eq!(Material::parse("negative_colour").unwrap(), Material::NegativeColour);

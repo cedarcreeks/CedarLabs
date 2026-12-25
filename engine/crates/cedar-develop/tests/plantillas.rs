@@ -57,14 +57,15 @@ fn sin_llenar(plantilla: &str) -> bool {
 }
 
 /// El diferencial de X8: cada nombre de la tabla es el nuestro (con el `_` de los nombres de dispositivo que pone
-/// Lightcraft), y cada plantilla con una ficha que CedarLabs no sabe llenar es un error de la receta.
+/// Lightcraft), y cada plantilla con una ficha que CedarLabs no sabe llenar es un error de la receta. Los que en Lightcraft
+/// pasan de 255 bytes, que ningún disco admite, son los suyos recortados (DT122).
 #[test]
 fn x8_los_nombres_con_plantilla_son_los_de_lightcraft() {
     let t = tabla();
-    assert_eq!(t["lightcraft"], "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023");
+    assert_eq!(t["lightcraft"], cedar_develop::ORACULO_REV);
     let fotos: Vec<Facts> = t["fotos"].as_array().unwrap().iter().map(hechos).collect();
     let creador = t["creador"].as_str().unwrap();
-    let (mut iguales, mut con_dispositivo, mut errores) = (0, 0, 0);
+    let (mut iguales, mut con_dispositivo, mut errores, mut recortados) = (0, 0, 0, 0);
     let mut fallos = Vec::new();
     for c in t["nombres"].as_array().unwrap() {
         let plantilla = c["plantilla"].as_str().unwrap();
@@ -88,15 +89,19 @@ fn x8_los_nombres_con_plantilla_son_los_de_lightcraft() {
         if esperado != nuestro {
             con_dispositivo += 1;
         }
+        let ext = nuestro.rsplit('.').next().unwrap();
+        let trozo = nuestro.strip_suffix(ext).and_then(|s| s.strip_suffix('.')).unwrap();
         if esperado == lc {
             iguales += 1;
+        } else if lc.len() > 255 && lc.ends_with(ext) && lc.starts_with(trozo) && (240..=248).contains(&nuestro.len()) {
+            recortados += 1;
         } else {
             fallos.push(format!("{plantilla:?} foto {} → CedarLabs {nuestro:?}, Lightcraft {lc:?}", c["foto"]));
         }
     }
     assert!(fallos.is_empty(), "{} nombres distintos:\n{}", fallos.len(), fallos.join("\n"));
     // Que la tabla ejercite lo que dice.
-    assert_eq!((iguales, con_dispositivo, errores), (896, 56, 112), "la tabla ya no ejercita lo mismo");
+    assert_eq!((iguales, recortados, con_dispositivo, errores), (876, 20, 56, 112), "la tabla ya no ejercita lo mismo");
 }
 
 /// Igual con las subcarpetas: la hora del lote, la de la tabla; los niveles con nombre de dispositivo, con su `_`.
@@ -218,8 +223,13 @@ fn x8_un_lote_con_plantilla_y_subcarpeta_deja_los_nombres_esperados() {
         "naming": "{carrete}_{fotograma:2}_{seq}", "startNumber": 5,
         "subfolder": "{date}/{carrete}/{date:%Y}-{emulsion}",
     });
-    let rep =
-        lote(&items, &out, receta, Conflict::Unique, &BatchExtras { films: &films, now: Some("2026-12-18T14:10:00") });
+    let rep = lote(
+        &items,
+        &out,
+        receta,
+        Conflict::Unique,
+        &BatchExtras { films: &films, now: Some("2026-12-18T14:10:00"), ..BatchExtras::default() },
+    );
     assert!(!rep.cancelled);
     for e in &rep.entries {
         ruta(&e.outcome);

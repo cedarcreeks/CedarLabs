@@ -5,6 +5,7 @@ import CoreGraphics
 import CryptoKit
 import Foundation
 import ImageIO
+import PDFKit
 import UniformTypeIdentifiers
 
 nonisolated(unsafe) var fallos: [String] = []
@@ -61,6 +62,15 @@ func pixeles16(_ img: CGImage, en cs: CGColorSpace) -> [UInt16] {
     return out
 }
 
+/// Los 256 grises de 8 bits en un espacio, gris o RGB.
+func rampaGris(_ cs: CGColorSpace) -> CGImage {
+    let comp = cs.numberOfComponents == 1 ? 1 : 4
+    let datos = Data((0..<256).flatMap { v in (0..<comp).map { $0 == 3 ? 255 : UInt8(v) } })
+    let info = CGBitmapInfo(rawValue: comp == 1 ? CGImageAlphaInfo.none.rawValue : CGImageAlphaInfo.noneSkipLast.rawValue)
+    return CGImage(width: 256, height: 1, bitsPerComponent: 8, bitsPerPixel: 8 * comp, bytesPerRow: 256 * comp, space: cs, bitmapInfo: info,
+                   provider: CGDataProvider(data: datos as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+}
+
 /// Muestras RGB de 16 bits de un espacio, en luz lineal (Rec.2020 lineal extendido) según ColorSync. Se le pasan en float:
 /// con una imagen de 8 o 16 bits ColorSync convierte por tablas (medido el 15-dic: 111/1024 donde lo exacto es 0,10849),
 /// y en float, exacto.
@@ -103,6 +113,17 @@ func ejecutar() async {
             exige(s.info.color_source == fuente, "\(f): origen \(s.info.color_source)")
         } catch { exige(false, "\(f): \(error)") }
     }
+
+    seccion("un RAW de cámara: se lee del sensor, se dice que es un RAW, no admite otro perfil y el diálogo lo deja elegir (T067)")
+    do {
+        let s = try SesionMotor(ruta: fixtures.appendingPathComponent("xtrans.raf").path)
+        exige(s.info.esRaw && s.info.format == "RAF" && !s.info.colorAsignado, "RAF: \(s.info)")
+        exige(s.info.width == 360 && s.info.height == 240, "RAF: \(s.info.width)×\(s.info.height), y no el JPEG de 240×160 que lleva dentro")
+        exige(s.info.origenColor == "De los números del sensor" && s.info.notes.contains { $0.contains("X-T30 II") }, "RAF: \(s.info.origenColor), \(s.info.notes)")
+        for e in ["raf", "dng", "nef", "cr3", "arw"] {
+            exige(UTType(filenameExtension: e)?.conforms(to: .rawImage) == true, "el diálogo de importar no deja elegir .\(e)")
+        }
+    } catch { exige(false, "RAF: \(error)") }
 
     seccion("diferencial contra ImageIO: el render neutro a 16 bits, dibujado en el espacio del fichero, da lo que lee ImageIO")
     for f in ["p3_16.tif", "adobe_8.tif", "srgb_8.png", "gris_16.png"] {
@@ -491,10 +512,11 @@ func ejecutar() async {
                   "exposición \(ev): la mancha marcada \(enMancha) de 100, en total \(m.cuenta(.originalAlto))")
             exige(m.cuentas.reduce(0, +) == w * h, "el recuento no suma la imagen: \(m.cuentas)")
         }
-        // El recorte del revelado: aparece al subir y se va al volver.
-        let subido = try s.mapaCaptura(try medido.fijando("light.exposure", 3), ladoMayor: 0)
+        // El recorte del revelado: aparece al subir y se va al volver. Con los blancos: desde el proceso 28 la exposición sola
+        // comprime sin llegar al blanco (T094).
+        let subido = try s.mapaCaptura(try medido.fijando("light.exposure", 3).fijando("light.whites", 100), ladoMayor: 0)
         let neutroMapa = try s.mapaCaptura(medido, ladoMayor: 0)
-        print("    diapositiva: recortado por el revelado con +3 EV \(subido.cuenta(.reveladoAlto)), en neutro \(neutroMapa.cuenta(.reveladoAlto))")
+        print("    diapositiva: recortado por el revelado con +3 EV y los blancos a 100 \(subido.cuenta(.reveladoAlto)), en neutro \(neutroMapa.cuenta(.reveladoAlto))")
         exige(subido.cuenta(.reveladoAlto) > 1000 && neutroMapa.cuenta(.reveladoAlto) == 0, "el recorte del revelado")
         // Con un giro, el mapa sale desde G5 (I13.5): sus cuentas suman el mapa y lo del original sigue marcado; medir un
         // digital, un error que lo dice.
@@ -770,6 +792,53 @@ func ejecutar() async {
         exige(try d1.valor("negative.exposure") == -1.0, "el guardado rechazado cambió el fotograma 1")
     } catch { exige(false, "\(error)") }
 
+    seccion("deshacer lo que separó una foto de su carrete la devuelve (DT105)")
+    do {
+        struct Roto: DocumentoMotor { func json() -> String { "{\"schema\":2,\"develop\":{\"light\":{\"exposure\":99}}}" } }
+        let lib = try BibliotecaMotor(ruta: tmp.appendingPathComponent("aparte.sqlite").path)
+        let s = try SesionMotor(ruta: fixtures.appendingPathComponent("gris_16.png").path)
+        let car = try lib.crearCarrete(DatosCarrete(name: "FP4"))
+        let f = try lib.anadir(s, carrete: car.id)
+        let base = try s.medirNegativo(try DocumentoRevelado.neutro().conMaterial("negative_bw"))
+        let otro = try base.fijando("negative.exposure", 1)
+        func sigue() throws -> Bool? { try lib.versiones(foto: f.id).first(where: \.current)?.follows_roll }
+        func doc() throws -> Documento? { try lib.documento(foto: f.id) }
+        // Un carrete que no comparte: se guarda como siempre y no hay nada a lo que volver.
+        exige(try !lib.guardarAparte(base, en: f) && sigue() == false && !lib.volverAlCarrete(f), "sin compartir, algo se separa")
+        try lib.compartirInterpretacion(carrete: car.id, de: base)
+        exige(try lib.volverAlCarrete(f) && sigue() == true && doc() == .proceso2(base), "con lo mismo que el carrete, no lo sigue")
+        // La luz no separa; la conversión, sí; y con lo de antes, vuelve.
+        let conLuz = try base.fijando("light.exposure", 0.5)
+        exige(try !lib.guardarAparte(conLuz, en: f) && sigue() == true && doc() == .proceso2(conLuz), "un cambio de luz separa la foto")
+        exige(try lib.guardarAparte(otro, en: f) && sigue() == false && doc() == .proceso2(otro), "otra conversión no la separa o no se guarda")
+        exige(try !lib.guardarAparte(try otro.fijando("light.exposure", 1), en: f), "una que ya está aparte se separa otra vez")
+        exige(try !lib.volverAlCarrete(f) && sigue() == false, "con otra conversión, vuelve al carrete")
+        exige(try !lib.guardarAparte(conLuz, en: f) && sigue() == false && lib.volverAlCarrete(f) && sigue() == true && doc() == .proceso2(conLuz),
+              "con lo de antes no vuelve, o cambia")
+        // El motor no lo acepta: sigue como estaba.
+        do {
+            try lib.guardarAparte(Roto(), en: f)
+            exige(false, "un documento que no vale se guardó")
+        } catch { exige(try sigue() == true && doc() == .proceso2(conLuz), "un guardado que falla la deja separada") }
+        // El carrete pasa a compartir otra: deshacer no la vuelve a enganchar, que le cambiaría el aspecto.
+        exige(try lib.guardarAparte(otro, en: f), "no se separa")
+        try lib.compartirInterpretacion(carrete: car.id, de: try base.fijando("negative.exposure", -1))
+        exige(try !lib.guardarAparte(conLuz, en: f) && !lib.volverAlCarrete(f) && sigue() == false && doc() == .proceso2(conLuz),
+              "con otra interpretación en el carrete, vuelve o cambia")
+        // Una foto que aún no tiene versión: la primera sigue al carrete si trae la suya, y si no, cuenta como separada.
+        let copia = tmp.appendingPathComponent("gris_16_c.png")
+        try? FileManager.default.removeItem(at: copia)
+        try FileManager.default.copyItem(at: fixtures.appendingPathComponent("gris_16.png"), to: copia)
+        let nueva = try lib.anadir(try SesionMotor(ruta: copia.path), carrete: car.id)
+        let inicial = try lib.documentoInicial(foto: nueva.id)
+        exige(try lib.guardarAparte(otro, en: nueva), "la primera versión con otra conversión no cuenta como separada")
+        try lib.guardar(inicial, foto: nueva.id)
+        exige(try lib.volverAlCarrete(nueva), "la que no tenía versión no vuelve al carrete")
+        // Suelta.
+        let suelta = try lib.colocar(foto: nueva.id, carrete: nil, numero: nil)
+        exige(try !lib.guardarAparte(otro, en: suelta) && !lib.volverAlCarrete(suelta), "una foto suelta se separa o vuelve")
+    } catch { exige(false, "\(error)") }
+
     seccion("versiones (I13.3, E5): crear, leer, elegir, renombrar y borrar, de ida y vuelta por el motor")
     do {
         let lib = try BibliotecaMotor(ruta: tmp.appendingPathComponent("versiones.sqlite").path)
@@ -789,14 +858,22 @@ func ejecutar() async {
         exige(actualDoc == .proceso2(d0) && otraDoc == .proceso2(d1), "elegir otra versión cambió algún documento")
         exige(try lib.renombrarVersion(prueba.id, nombre: "  Prueba 2 ").name == "Prueba 2", "renombrar no recorta o no cambia el nombre")
         func error(_ f: () throws -> Void) -> String {
-            do { try f(); return "pasó" } catch let e as CedarError { return e.mensaje } catch { return "\(error)" }
+            do { try f(); return "pasó" } catch { return "\(error)" }
         }
+        // Lo que se lee en la app (T023): la frase, sin el tipo de error del motor ni el número interno de la foto.
         let repetido = error { try lib.renombrarVersion(prueba.id, nombre: principal.name) }
-        exige(repetido.contains("ya tiene una versión «\(principal.name)»"), "renombrar con un nombre repetido: \(repetido)")
+        exige(repetido == "la foto ya tiene una versión «\(principal.name)»", "renombrar con un nombre repetido: \(repetido)")
         let vacio = error { try lib.renombrarVersion(prueba.id, nombre: "   ") }
         exige(vacio.contains("necesita un nombre"), "renombrar sin nombre: \(vacio)")
         let creadaRepetida = error { _ = try lib.crearVersion(foto: f.id, nombre: "Prueba 2", d0) }
-        exige(creadaRepetida.contains("ya tiene una versión «Prueba 2»"), "crear con un nombre repetido: \(creadaRepetida)")
+        exige(creadaRepetida == "la foto ya tiene una versión «Prueba 2»", "crear con un nombre repetido: \(creadaRepetida)")
+        let sinControl = error { _ = try d0.fijando("light.no_existe", 1) }
+        exige(sinControl.contains("no_existe") && !sinControl.contains("documento de edición"), "un control que no existe: \(sinControl)")
+        do { _ = try SesionMotor(ruta: "/no/existe.tif") } catch {
+            exige("\(error)".hasPrefix("error de lectura o escritura: ") && frase(error).hasPrefix("Error de lectura"), "uno de disco: \(error)")
+        }
+        exige(frase(CedarError(codigo: 9, mensaje: "error de la biblioteca: el carrete ya tiene un fotograma 1")) == "El carrete ya tiene un fotograma 1",
+              "la frase de un error")
         let actual = error { try lib.borrarVersion(principal.id) }
         let quedan = try lib.versiones(foto: f.id).count
         exige(actual.contains("es la versión actual") && quedan == 2, "borrar la actual: \(actual), quedan \(quedan)")
@@ -817,6 +894,7 @@ func ejecutar() async {
     comprobarMotas()
     comprobarTecnico()
     comprobarOpcionesDeSalida()
+    comprobarGris()
     comprobarRecetasDeExportacion()
     comprobarLotes()
     comprobarCamposDeExportacion()
@@ -824,13 +902,43 @@ func ejecutar() async {
     comprobarRecetasDeRevelado()
     comprobarCantidadYFavoritas()
     comprobarRecorte()
+    comprobarMascaras()
+    comprobarManosDeMascaras()
+comprobarPincel()
+comprobarRangos()
     comprobarGuias()
+    comprobarRepartoDeContactos()
+    comprobarHojaDeContactos()
+    comprobarElegir()
+    comprobarClicZoom()
+    comprobarAutomatico()
+    comprobarCurva()
+    await comprobarColorPunto()
+    comprobarSecciones()
+    comprobarVarias()
+    comprobarLeer()
+    comprobarComparar()
+    comprobarZoomYRejilla()
+    comprobarHistorial()
+    comprobarCopiasBiblioteca()
+    await comprobarMarcasEnLaBiblioteca()
+    comprobarQuitar()
+    comprobarOriginalesQueFaltan()
+    comprobarOtrosDiscos(fixtures)
+    comprobarFotoCopiada(fixtures)
+    comprobarAjustesMascara()
+    comprobarAjustesDeLightroom()
+    do { try comprobarDatosFoto() } catch { exige(false, "datos de la foto: \(error)") }
     do {
         let s = try SesionMotor(ruta: fixtures.appendingPathComponent("p3_16.tif").path)
         await comprobarSuperficieVista(s, try DocumentoRevelado.neutro().fijando("light.exposure", 0.4))
     } catch { exige(false, "\(error)") }
     comprobarVistaRecorte()
+    comprobarAsasConTeclado()
+    comprobarLetrerosYCursores()
+    comprobarProporcionRecordada()
     comprobarGeometria()
+    comprobarProporcionesPropias()
 }
 
 
@@ -866,6 +974,12 @@ func comprobarInspector() {
         let idsColor = Set(nc.flatMap { $0.controles.map(\.id) })
         exige(nc.first?.id == "negativo" && idsColor.isSuperset(of: ["negative.temp", "negative.range", "wb.temp"])
               && !idsBN.contains("negative.temp"), "el inspector del negativo color: \(nc.first?.id ?? "nada")")
+        // T095: el virado de la copia, sólo con color; su tono pide la conversión avanzada y su cantidad.
+        let copia = nc.first { $0.id == "copia" }, tono = copia?.controles.first { $0.id == "negative.highlightHue" }?.depende
+        exige(copia?.interpretacion == true && copia?.controles.count == 9 && !bn.contains { $0.id == "copia" } && idsBN.contains("negative.shadowRolloff"),
+              "el virado de la copia: \(copia?.controles.map(\.id) ?? [])")
+        exige(tono?.avanzado == true && tono?.control == "negative.highlightAmount" && tono?.motivo.contains("«Avanzada»") == true,
+              "la dependencia del tono de un virado: \(String(describing: tono))")
         do {
             _ = try SeccionInspector.de(material: "negative_color")
             exige(false, "un material desconocido (negative_color) dio inspector")
@@ -945,6 +1059,15 @@ func comprobarPerfilYBlancoYNegro() {
         exige(f.bn && f.bnPorPerfil && !f.tratamientoBn && !f.mezclaBnNeutra, "un perfil B/N con su mezcla: \(f)")
         let t = try d.conBlancoYNegro(true).aspecto()
         exige(t.bn && t.tratamientoBn && !t.bnPorPerfil && t.mezclaBnNeutra, "el tratamiento B/N: \(t)")
+        // El proceso (T094): en blanco y negro, el mezclador sólo actúa en una foto de antes, y con mezcla.
+        let rojo = todos.first { $0.id == "mixer.red.sat" }
+        let vieja = try DocumentoRevelado(json: d.texto.replacingOccurrences(of: #""process":\s*[0-9]+"#, with: #""process":19"#, options: .regularExpression))
+        exige(try vieja.aspecto().procesoDeAntes && !a0.procesoDeAntes && vieja.conProcesoActual() == d && d.conProcesoActual() == d, "el proceso de una foto de antes")
+        if let rojo, let sat {
+            let mezcla = try d.conBlancoYNegro(true).fijando("bw.red", 40).aspecto(), suya = try vieja.conBlancoYNegro(true).fijando("bw.red", 40).aspecto()
+            exige(mezcla.motivoEnBn(rojo) == rojo.nuncaEnBn && rojo.nuncaEnBn != nil && suya.motivoEnBn(rojo) == nil, "el mezclador en blanco y negro, con mezcla")
+            exige(t.motivoEnBn(sat) == sat.soloColor && mezcla.motivoEnBn(sat) == nil && a0.motivoEnBn(rojo) == nil, "la saturación en blanco y negro")
+        } else { exige(false, "falta mixer.red.sat o color.saturation") }
         do {
             _ = try d.conPerfil("lc.inventado")
             exige(false, "un perfil desconocido pasó")
@@ -955,6 +1078,9 @@ func comprobarPerfilYBlancoYNegro() {
         } catch let e as CedarError { exige(e.tipo == .edicionNoValida, "\(e.tipo)") }
     } catch { exige(false, "\(error)") }
 }
+
+// La que necesita el bucle del hilo principal, antes de dejarlo esperando a las demás.
+comprobarDeshacer()
 
 let fin = DispatchSemaphore(value: 0)
 Task.detached { await ejecutar(); fin.signal() }
@@ -969,8 +1095,8 @@ func comprobarPegarPorGrupos() {
     seccion("copiar y pegar por grupos por la frontera (I13.2, D3)")
     do {
         let grupos = try GrupoAjustes.lista()
-        exige(grupos.count == 22 && grupos.first?.id == "profile" && grupos.first?.nombre == "Perfil", "la lista de grupos: \(grupos.prefix(2))")
-        exige(grupos.filter { !$0.porDefecto }.map(\.id) == ["crop", "masks", "spots", "redEye", "lensBlur"],
+        exige(grupos.count == 23 && grupos.first?.id == "profile" && grupos.first?.nombre == "Perfil", "la lista de grupos: \(grupos.prefix(2))")
+        exige(grupos.filter { !$0.porDefecto }.map(\.id) == ["crop", "masks", "spots", "redEye", "lensBlur", "negativeMeasurement"],
               "los que no se marcan por defecto: \(grupos.filter { !$0.porDefecto }.map(\.id))")
         let neutro = try DocumentoRevelado.neutro()
         let origen = try neutro.fijando("light.exposure", 1).fijando("color.saturation", 30)
@@ -978,10 +1104,13 @@ func comprobarPegarPorGrupos() {
         let (sat, exp) = (try p.documento.valor("color.saturation"), try p.documento.valor("light.exposure"))
         exige(!p.conversionSinPegar && sat == 30 && exp == 0, "pegar «Color»: saturación \(sat), exposición \(exp)")
         let negativo = try origen.conMaterial("negative_bw")
-        let q = try neutro.pegando(negativo, grupos: ["negative", "light"])
+        let q = try neutro.pegando(negativo, grupos: ["convertNegative", "light"])
         let expQ = try q.documento.valor("light.exposure")
         exige(q.conversionSinPegar && q.documento.material == "digital" && expQ == 1,
               "la conversión de un negativo a un digital: \(q.conversionSinPegar) \(q.documento.material)")
+        let dicho = [["light", "convertNegative"], ["negativeMeasurement", "convertNegative"], ["negative"], ["light", "negativeMeasurement"]]
+        exige(dicho.map(GrupoAjustes.delNegativo) == Array(repeating: "La conversión del negativo", count: 3) + ["La medida del escaneo"],
+              "lo que se dice que no viajó: \(dicho.map(GrupoAjustes.delNegativo))")
         do {
             _ = try neutro.pegando(origen, grupos: ["inventado"])
             exige(false, "un grupo desconocido pasó")
@@ -1290,6 +1419,56 @@ func comprobarMotas() {
     } catch { exige(false, "motas: \(error)") }
 }
 
+/// T012 (DT104): un blanco y negro en un canal se ve en macOS como en tres, en los cinco espacios y los tres formatos; una foto en
+/// color no cambia; y la receta lleva la clave sólo si está puesta.
+func comprobarGris() {
+    seccion("exportar un blanco y negro en un canal (T012), abierto con ImageIO y ColorSync")
+    do {
+        func receta(_ formato: String, _ espacio: String, _ gris: Bool) throws -> RecetaExportacion {
+            var c = try CamposExportacion(parametros: #"{"format":"\#(formato == "jpeg" ? "jpeg" : "tiff")"}"#)
+            if formato == "tiff8" { c.bits = 8 }
+            if formato == "jpeg" { c.calidad = 95 }
+            (c.espacio, c.gris) = (espacio, gris)
+            exige(try CamposExportacion(parametros: c.parametros) == c && c.parametros.contains("grayIfNeutral") == gris, "la receta: \(c.parametros)")
+            return RecetaExportacion(nombre: "gris", parametros: c.parametros)
+        }
+        let s = try SesionMotor(ruta: fixtures.appendingPathComponent("negativo_bn_16.tif").path)
+        let bn = try DocumentoRevelado.neutro().conMaterial("negative_bw").conPreset("cl.tri-x", cantidad: 100)
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        for formato in ["tiff16", "tiff8", "jpeg"] {
+            for espacio in ["srgb", "displayP3", "adobeRgb", "proPhoto", "rec2020"] {
+                var imagenes: [CGImage] = [], bytes: [Int] = []
+                for gris in [false, true] {
+                    let dest = tmp.appendingPathComponent("gris_\(gris).\(formato == "jpeg" ? "jpg" : "tif")")
+                    let inf = try s.exportar(bn, a: dest.path, receta: try receta(formato, espacio, gris))
+                    exige(inf.profile?.hasPrefix("Gris (") == gris, "\(formato), \(espacio): el informe dice \(inf.profile ?? "-")")
+                    bytes.append(inf.bytes)
+                    if let i = CGImageSourceCreateWithURL(dest as CFURL, nil).flatMap({ CGImageSourceCreateImageAtIndex($0, 0, nil) }) { imagenes.append(i) }
+                }
+                guard imagenes.count == 2 else { exige(false, "\(formato), \(espacio): ImageIO no los abre"); continue }
+                exige(imagenes.map { $0.colorSpace?.model } == [.rgb, .monochrome] && imagenes[1].bitsPerPixel == (formato == "tiff16" ? 16 : 8), "\(formato), \(espacio): \(imagenes[1])")
+                func separan(_ a: CGImage, _ b: CGImage) -> Double {
+                    let (tres, uno) = (pixeles16(a, en: srgb), pixeles16(b, en: srgb))
+                    return tres.count == uno.count ? Double(zip(tres, uno).map { abs(Int($0) - Int($1)) }.max() ?? .max) / 257 : .infinity
+                }
+                // Los dos perfiles, con la misma rampa: el mismo número es la misma luz. En 8 bits la foto no sirve de juez: un nivel de
+                // redondeo en las sombras de otro espacio son hasta 2,7 de sRGB, también entre dos ficheros de tres canales.
+                let rampa = separan(rampaGris(imagenes[0].colorSpace!), rampaGris(imagenes[1].colorSpace!))
+                exige(rampa <= 0.01, "\(formato), \(espacio): el mismo número se separa \(rampa) niveles")
+                if formato == "tiff16" { exige(separan(imagenes[0], imagenes[1]) <= 1, "\(espacio): en macOS se separan \(separan(imagenes[0], imagenes[1])) niveles") }
+                exige(bytes[1] < bytes[0], "\(formato), \(espacio): \(bytes)")
+            }
+        }
+        let color = try SesionMotor(ruta: fixtures.appendingPathComponent("p3_16.tif").path), neutro = try DocumentoRevelado.neutro()
+        let iguales = try [false, true].map { g in
+            let dest = tmp.appendingPathComponent("color_\(g).tif")
+            _ = try color.exportar(neutro, a: dest.path, receta: try receta("tiff16", "original", g))
+            return try Data(contentsOf: dest)
+        }
+        exige(iguales[0] == iguales[1], "la opción cambia una foto en color")
+    } catch { exige(false, "gris: \(error)") }
+}
+
 func comprobarOpcionesDeSalida() {
     seccion("opciones de salida por la frontera (I13.4, X1–X3): tamaño, enfoque y política de metadatos, releídos con ImageIO")
     do {
@@ -1481,6 +1660,53 @@ func comprobarLotes() {
 
 /// I13.4, X6: los campos que edita la hoja de exportar, de ida y vuelta por la forma completa del motor.
 func comprobarCamposDeExportacion() {
+    seccion("cómo se exportó la última vez (T025): ida y vuelta por el disco, cada biblioteca lo suyo, y lo que no se entiende se dice")
+    do {
+        let dir = tmp.appendingPathComponent("última exportación \(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let bib = dir.appendingPathComponent("biblioteca.sqlite").path, otra = dir.appendingPathComponent("otra.sqlite").path
+        let fabrica = try BibliotecaMotor(ruta: tmp.appendingPathComponent("t025.sqlite").path).recetasExportacionDeFabrica()
+        exige(try UltimaExportacion.leer(biblioteca: bib) == nil, "sin fichero, nunca se exportó")
+        var hechas = 0
+        for r in fabrica {
+            for (junto, carpeta) in [(false, dir.path), (true, dir.path), (true, nil)] as [(Bool, String?)] {
+                for conflicto in Conflicto.allCases {
+                    var c = try CamposExportacion(receta: r)
+                    c.tamano = .init(modo: "longEdge", valor: 1234.5, alto: 0, noAmpliar: false)
+                    c.nombre = "{date:%Y}_{name} «ñ»"
+                    c.juntoAlOriginal = junto
+                    let u = UltimaExportacion(receta: r.nombre, cambiada: true, campos: c, carpeta: carpeta, conflicto: conflicto)
+                    try u.guardar(biblioteca: bib)
+                    let v = try UltimaExportacion.leer(biblioteca: bib)
+                    exige(v == u && v.flatMap { try? CamposExportacion(parametros: $0.parametros) } == c, "ida y vuelta de «\(r.nombre)», \(junto), \(conflicto)")
+                    exige(v?.impedimento == nil, "con su carpeta, o junto a los originales, se puede repetir")
+                    hechas += 1
+                }
+            }
+        }
+        exige(hechas >= 9, "casos: \(hechas)")
+        exige(try UltimaExportacion.leer(biblioteca: otra) == nil, "otra biblioteca no ve lo de ésta")
+        exige((try FileManager.default.contentsOfDirectory(atPath: dir.path)) == ["biblioteca.ultima_exportacion.json"], "un solo fichero, junto a la biblioteca")
+        let campos = try CamposExportacion(receta: fabrica[0])
+        var u = UltimaExportacion(receta: "Web", cambiada: false, campos: campos, carpeta: dir.appendingPathComponent("Salidas").path, conflicto: .omitir)
+        exige(u.descripcion == "«Web» a «Salidas»", u.descripcion)
+        exige(u.impedimento?.contains("Salidas") == true, "sin la carpeta no se repite, y dice cuál: \(u.impedimento ?? "nada")")
+        try Data().write(to: dir.appendingPathComponent("Salidas"))
+        exige(u.impedimento != nil, "un fichero con ese nombre no es la carpeta")
+        u.carpeta = nil
+        exige(u.impedimento != nil, "sin carpeta conocida no se repite")
+        u.cambiada = true
+        u.juntoAlOriginal = true
+        exige(u.descripcion == "«Web» con cambios, junto a cada original" && u.impedimento == nil, u.descripcion)
+        for roto in ["", "{}", "{\"receta\":\"Web\"", "[]"] {
+            try Data(roto.utf8).write(to: UltimaExportacion.fichero(biblioteca: bib))
+            var dicho = false
+            do { _ = try UltimaExportacion.leer(biblioteca: bib) } catch { dicho = true }
+            exige(dicho, "un fichero roto («\(roto)») se dice, no se toma por «nunca»")
+        }
+        try FileManager.default.removeItem(at: dir)
+    } catch { exige(false, "la última exportación: \(error)") }
+
     seccion("los campos de una receta de exportación (I13.4, X6): ida y vuelta por la forma completa del motor")
     do {
         let lib = try BibliotecaMotor(ruta: tmp.appendingPathComponent("x6.sqlite").path)
@@ -1505,7 +1731,7 @@ func comprobarCamposDeExportacion() {
         // Cada campo editado llega al motor: lo que la hoja cambia es lo que se exporta.
         var c = try CamposExportacion(receta: lib.recetasExportacionDeFabrica()[0])
         exige(c.formato == .jpeg && c.calidad == 85 && c.espacio == "srgb" && c.tamano?.modo == "longEdge" && c.tamano?.valor == 2048
-              && c.enfoque == "none" && c.metadatos == "all" && !c.quitarUbicacion && c.derechos == nil, "la primera de fábrica: \(c)")
+              && c.enfoque == "none" && c.metadatos == "all" && !c.quitarUbicacion && !c.derechos.hay, "la primera de fábrica: \(c)")
         c.formato = .tiff; c.bits = 8; c.espacio = "displayP3"; c.enfoque = "matte"; c.cantidadEnfoque = "high"
         c.metadatos = "copyright"; c.quitarUbicacion = true
         c.tamano = .init(modo: "dimensions", valor: 640, alto: 480, noAmpliar: false)
@@ -1519,8 +1745,27 @@ func comprobarCamposDeExportacion() {
         exige(try CamposExportacion(parametros: c.parametros).tamano == nil, "sin tamaño, el de la foto")
         let conDerechos = try CamposExportacion(parametros: #"{"format":"jpeg","rights":{"copyright":"© CedarLabs","creator":""}}"#)
         let derechosVuelta = try CamposExportacion(parametros: conDerechos.parametros)
-        exige(conDerechos.derechos?.contains("© CedarLabs") == true && derechosVuelta == conDerechos,
-              "los derechos, tal cual: \(conDerechos.derechos ?? "-")")
+        exige(conDerechos.derechos == .init(autor: "", copyright: "© CedarLabs") && derechosVuelta == conDerechos,
+              "los derechos, tal cual, también el que se quita: \(conDerechos.derechos)")
+        // Escritos en la hoja y leídos del fichero (T025): los cinco.
+        let foto = fixtures.appendingPathComponent("srgb_q90.jpg").path
+        let neutroDerechos = try DocumentoRevelado.neutro()
+        var d = try CamposExportacion(receta: lib.recetasExportacionDeFabrica()[0])
+        d.derechos = .init(autor: "Autora Ñandú", copyright: "© 2026 Autora", estado: "copyrighted", condiciones: "Con permiso", enlace: "https://example.org/derechos")
+        let salida = tmp.appendingPathComponent("t025-derechos")
+        let lote = try exportarLote([(foto, neutroDerechos)], a: salida.path, receta: RecetaExportacion(nombre: "derechos", parametros: d.parametros))
+        guard case let .exportada(hecha) = lote.entradas[0].resultado, let fuente = CGImageSourceCreateWithURL(URL(fileURLWithPath: hecha.path) as CFURL, nil),
+              let xmp = CGImageSourceCopyMetadataAtIndex(fuente, 0, nil) else {
+            exige(false, "los derechos escritos en la hoja: \(lote.entradas[0].resultado)")
+            return
+        }
+        let leido = { (ruta: String) -> String? in CGImageMetadataCopyStringValueWithPath(xmp, nil, ruta as CFString) as String? }
+        let leidos: [String?] = ["dc:creator[0]", "dc:rights[x-default]", "xmpRights:Marked", "xmpRights:UsageTerms[x-default]", "xmpRights:WebStatement"].map(leido)
+        exige(leidos == ["Autora Ñandú", "© 2026 Autora", "True", "Con permiso", "https://example.org/derechos"], "del fichero: \(leidos)")
+        d.metadatos = "none"
+        exige((try? completarReceta(d.parametros)) == nil, "sin metadatos no se escriben derechos, y se dice")
+        d.derechos = .init()
+        exige((try? completarReceta(d.parametros)) != nil, "sin derechos, los metadatos en «Ninguno» valen")
         do {
             _ = try CamposExportacion(parametros: #"{"format":"png"}"#)
             exige(false, "una receta en PNG pasó")
@@ -1607,7 +1852,7 @@ func comprobarRecetasDeRevelado() {
             revelados.append(try neutro.conMaterial(materiales[k % 4]).conPreset(p.id, cantidad: [100, 60, 180][k % 3]))
         }
         let ids = try GrupoAjustes.lista().map(\.id)
-        let juegos: [[String]] = [["color", "light"], ["negative"], ["profile", "treatment", "grain"], ids, ["masks", "crop"]]
+        let juegos: [[String]] = [["color", "light"], ["convertNegative"], ["profile", "treatment", "grain"], ids, ["masks", "crop"]]
         var n = 0
         for (i, src) in revelados.enumerated() {
             let g = juegos[i % juegos.count]
@@ -1633,6 +1878,19 @@ func comprobarRecetasDeRevelado() {
                 exige(false, "se guardó «\(nombre)» con \(grupos)")
             } catch let e as CedarError { exige(!e.mensaje.isEmpty, "sin mensaje") }
         }
+        // T026: ponerla al día sólo cambia el revelado, y las carpetas ordenan los menús.
+        let deLuz = try lib.crearRecetaRevelado("De luz", documento: revelados[0], grupos: ["light"])
+        _ = try lib.marcarRecetaFavorita(deLuz.id, true)
+        let movida = try lib.moverRecetaRevelado(deLuz.id, a: " Playa ")
+        let puesta = try lib.cambiarRecetaRevelado(deLuz.id, documento: revelados[1])
+        exige(puesta == movida && puesta.carpeta == "Playa" && puesta.favorita && puesta.grupos == ["light"], "al día: \(puesta)")
+        exige(try lib.documentoDeReceta(deLuz.id) == .proceso2(revelados[1]), "al día: no guarda el revelado")
+        _ = try lib.moverRecetaRevelado(renombrada.id, a: "Bosque 10")
+        _ = try lib.moverRecetaRevelado(try lib.recetasRevelado().first { $0.nombre == "r2" }!.id, a: "Bosque 9")
+        let orden = RecetaRevelado.porCarpetas(try lib.recetasRevelado())
+        exige(orden.map(\.carpeta) == [nil, "Bosque 9", "Bosque 10", "Playa"] && orden.map(\.dentro.count) == [n - 2, 1, 1, 1], "carpetas: \(orden.map(\.carpeta))")
+        exige(try lib.moverRecetaRevelado(deLuz.id, a: nil).carpeta == nil && RecetaRevelado.porCarpetas([]).isEmpty, "sacar de la carpeta")
+        try lib.borrarRecetaRevelado(deLuz.id)
         try lib.borrarRecetaRevelado(renombrada.id)
         exige(try lib.recetasRevelado().count == n - 1, "borrar")
     } catch { exige(false, "recetas de revelado: \(error)") }
@@ -1698,6 +1956,9 @@ func comprobarRecorte() {
         d = try neutro.recortando("photo.flipHorizontal", ancho: 3000, alto: 2000)
         exige(d != neutro, "voltear no cambió nada")
         exige(try d.recortando("photo.flipHorizontal", ancho: 3000, alto: 2000) == neutro, "dos volteos no deshacen")
+        // T074: voltear y girar a la derecha es girar a la izquierda y voltear, y no girar a la derecha y voltear.
+        let alReves = try neutro.recortando("photo.rotateLeft", ancho: 3000, alto: 2000).recortando("photo.flipHorizontal", ancho: 3000, alto: 2000)
+        exige(try d.recortando("photo.rotateRight", ancho: 3000, alto: 2000) == alReves, "con la foto volteada, girar a la derecha gira a la izquierda")
         for (o, p) in [("crop.nada", "{}"), ("crop.set", #"{"rect": [0.1]}"#)] {
             do {
                 _ = try neutro.recortando(o, p, ancho: 3000, alto: 2000)
@@ -1709,6 +1970,359 @@ func comprobarRecorte() {
                               "13x18", "210x297", "1.19x1", "11x8", "1.66x1", "1.85x1", "2.39x1", "65x24"], "proporciones: \(p.map(\.id))")
         exige(p.filter { $0.grupo.isEmpty }.map(\.id) == ["free", "original"] && Set(p.map(\.grupo)).count == 3, "grupos: \(p.map(\.grupo))")
     } catch { exige(false, "el recorte: \(error)") }
+}
+
+/// T069, M2: las máscaras por la frontera, como las usa el inspector.
+func comprobarMascaras() {
+    seccion("las máscaras (T069): crear, ajustar la elegida, duplicar y borrar; los nombres libres y los deslizadores por material")
+    do {
+        let neutro = try DocumentoRevelado.neutro()
+        exige(try neutro.mascaras().isEmpty, "un documento nuevo trae máscaras")
+        var (d, e) = try neutro.enmascarando("mask.add", #"{"kind": "linear", "name": "Lineal 1"}"#, elegida: nil, ancho: 3000, alto: 2000)
+        let una = e
+        (d, e) = try d.enmascarando("mask.add", #"{"kind": "radial", "name": "Radial 1"}"#, elegida: e, ancho: 3000, alto: 2000)
+        let dos = try d.mascaras()
+        exige(dos.map(\.nombre) == ["Lineal 1", "Radial 1"] && una != nil && e != una, "dos máscaras: \(dos)")
+        let c = try Mascara.controles(material: "digital")
+        for (i, x) in c.enumerated() {
+            let v = i.isMultiple(of: 2) ? x.max : x.min + (x.max - x.min) / 4
+            // el deslizador pasa por aquí al arrastrarlo: sin conversión, el valor es el mismo
+            let (ida, vuelta) = (try? x.delDocumento(v), try? x.enseñado(v))
+            exige(ida == v && vuelta == v, "\(x.id): \(v) se convierte en \(String(describing: ida)) y \(String(describing: vuelta))")
+            let f = try d.fijandoEnMascara(x.id, v, mascara: una!, ancho: 3000, alto: 2000)
+            let m = try f.mascaras()
+            exige(m[0].ajustes[x.id] == v, "\(x.id): pedí \(v) y guarda \(String(describing: m[0].ajustes[x.id]))")
+            exige(m[1] == dos[1], "\(x.id) de la primera cambió la segunda")
+            exige(m[0].fila == dos[0].fila, "\(x.id): la fila cambia con un ajuste")
+            exige(try f.fijandoEnMascara(x.id, x.defecto, mascara: una!, ancho: 3000, alto: 2000) == d, "\(x.id): volver a su valor no deja el documento de antes")
+        }
+        exige(Set(c.map(\.id)).count == 18 && c.allSatisfy { $0.id.hasPrefix(Mascara.prefijo) && $0.escala == "directa" }, "deslizadores: \(c.map(\.id))")
+        exige(try Mascara.controles(material: "negative_bw").count == 15, "en un negativo B/N sobran la saturación, el tono y las franjas")
+        exige(Mascara.nombreLibre("Lineal", entre: dos) == "Lineal 2" && Mascara.nombreLibre("Pincel", entre: dos) == "Pincel 1", "nombres libres")
+        let (sin, ninguna) = try d.enmascarando("mask.deleteAll", elegida: e, ancho: 3000, alto: 2000)
+        exige(sin == neutro && ninguna == nil, "borrarlas todas no deja el documento de antes")
+        for (o, p) in [("mask.nada", "{}"), ("mask.adjust", "{}"), ("mask.add", #"{"kind": "sky"}"#)] {
+            do {
+                _ = try d.enmascarando(o, p, elegida: e, ancho: 3000, alto: 2000)
+                exige(false, "se aceptó \(o) \(p)")
+            } catch let x as CedarError { exige(x.mensaje.contains(o), "\(o): «\(x.mensaje)»") }
+        }
+    } catch { exige(false, "las máscaras: \(error)") }
+}
+
+/// T069, M3: lo que se dibuja de las máscaras, lo que coge un clic y lo que hace un arrastre, por la frontera.
+func comprobarManosDeMascaras() {
+    seccion("las manos sobre las máscaras (T069): dibujar, coger y arrastrar en la vista")
+    do {
+        let (w, h) = (3000, 2000)
+        let lienzo = CGSize(width: 1500, height: 1000)
+        let neutro = try DocumentoRevelado.neutro()
+        exige(try neutro.vistaMascaras(ancho: w, alto: h).isEmpty, "sin máscaras se dibuja algo")
+        func cerca(_ a: CGPoint?, _ x: Double, _ y: Double) -> Bool { a.map { abs($0.x - x) < 1e-6 && abs($0.y - y) < 1e-6 } ?? false }
+        let (d, e) = try neutro.arrastrandoMascara(.dibujar(clase: "radial", nombre: "Radial 1"), desde: CGPoint(x: 0.5, y: 0.5),
+                                                   hasta: CGPoint(x: 0.6, y: 0.59), mayusculas: true, elegida: nil, ancho: w, alto: h)
+        guard let id = e, let v = try d.vistaMascaras(ancho: w, alto: h).first, let p = v.partes.first else { exige(false, "no se dibujó"); return }
+        exige(try d.mascaras().map(\.nombre) == ["Radial 1"] && v.id == id && p.lineas.count == 1, "\(v)")
+        exige(cerca(p.asa(0), 0.5, 0.5) && cerca(p.asa(1), 0.6, 0.5) && cerca(p.asa(4), 0.5, 0.35) && cerca(p.asa(5), 0.68, 0.5), "⇧, un círculo: \(p.asas)")
+        let lado = try d.agarreMascara(en: CGPoint(x: 0.605, y: 0.5), lienzo: lienzo, tolerancia: 10, elegida: id, ancho: w, alto: h)
+        exige(lado == AgarreMascara(mascara: id, parte: 0, asa: 1), "a 7,5 px del lado: \(String(describing: lado))")
+        exige(try d.agarreMascara(en: CGPoint(x: 0.605, y: 0.5), lienzo: lienzo, tolerancia: 5, elegida: id, ancho: w, alto: h) == nil, "con 5 px de tolerancia también se coge")
+        exige(try d.agarreMascara(en: CGPoint(x: 0.6, y: 0.5), lienzo: lienzo, tolerancia: 10, elegida: nil, ancho: w, alto: h) == nil, "se coge el lado de una sin elegir")
+        if let lado {
+            let desde = CGPoint(x: 0.6, y: 0.5), hasta = CGPoint(x: 0.7, y: 0.5)
+            let (suelto, _) = try d.arrastrandoMascara(.agarre(lado), desde: desde, hasta: hasta, elegida: id, ancho: w, alto: h)
+            let (junto, sigue) = try d.arrastrandoMascara(.agarre(lado), desde: desde, hasta: hasta, alt: true, elegida: id, ancho: w, alto: h)
+            let (a, b) = (try suelto.vistaMascaras(ancho: w, alto: h)[0].partes[0], try junto.vistaMascaras(ancho: w, alto: h)[0].partes[0])
+            exige(cerca(a.asa(1), 0.7, 0.5) && cerca(a.asa(4), 0.5, 0.35), "un lado: \(a.asas)")
+            exige(cerca(b.asa(1), 0.7, 0.5) && cerca(b.asa(4), 0.5, 0.2) && sigue == id, "⌥, los dos: \(b.asas)")
+        }
+        // Las flechas: Tab recorre las que se ven, parte a parte; un paso es un 0,1 % del lado largo; y un círculo se puede ovalar.
+        let (dosPartes, _) = try d.arrastrandoMascara(.dibujar(clase: "linear", nombre: "", op: "add"), desde: CGPoint(x: 0.2, y: 0.5), hasta: CGPoint(x: 1.2, y: 0.5),
+                                                      elegida: id, ancho: w, alto: h)
+        if let u = try dosPartes.vistaMascaras(ancho: w, alto: h).first {
+            var orden: [String] = [], a = AgarreMascara(mascara: id, parte: 0, asa: 0)
+            while orden.count < 12 {
+                orden.append("\(a.parte).\(a.asa)")
+                guard let s = u.asaSiguiente(de: a, atras: false) else { break }
+                exige(u.asaSiguiente(de: s, atras: true) == a, "⇧Tab desde \(s) no vuelve a \(a)")
+                a = s
+            }
+            exige(orden == ["0.0", "0.1", "0.2", "0.3", "0.4", "0.5", "1.0", "1.1"], "Tab recorre \(orden), con el final del lineal fuera de la foto")
+            exige(u.asaSiguiente(de: AgarreMascara(mascara: id, parte: 1, asa: 2), atras: false)?.asa == 0 && u.sitio(AgarreMascara(mascara: id, parte: 1, asa: 1)) != nil
+                    && u.sitio(AgarreMascara(mascara: id + 1, parte: 1, asa: 1)) == nil && u.sitio(AgarreMascara(mascara: id, parte: 2, asa: 0)) == nil, "el sitio de un asa")
+        } else { exige(false, "sin la máscara de dos partes") }
+        for (tam, paso) in [(CGSize(width: 3000, height: 2000), CGVector(dx: 0.001, dy: -0.0015)), (CGSize(width: 1000, height: 4000), CGVector(dx: 0.004, dy: -0.001))] {
+            let q = VistaMascara.paso(dx: 1, dy: -1, en: tam)
+            exige(abs(q.dx - paso.dx) < 1e-15 && abs(q.dy - paso.dy) < 1e-15, "un paso en \(tam): \(q)")
+        }
+        let (circulo, _) = try neutro.arrastrandoMascara(.dibujar(clase: "radial", nombre: "Círculo"), desde: CGPoint(x: 0.5, y: 0.5), hasta: CGPoint(x: 0.6, y: 0.65),
+                                                         elegida: nil, ancho: w, alto: h)
+        if let r = try circulo.vistaMascaras(ancho: w, alto: h).first?.partes.first, let x = r.asa(1), let y = r.asa(2) {
+            exige(abs(abs(x.x - 0.5) * Double(w) - abs(y.y - 0.5) * Double(h)) < 1, "no es un círculo: \(r.asas)")
+            for (fino, medio) in [(true, 0.0005), (false, 0.0)] {
+                let (e, _) = try circulo.arrastrandoMascara(.agarre(AgarreMascara(mascara: id, parte: 0, asa: 1)), desde: x, hasta: CGPoint(x: x.x + 0.001, y: x.y),
+                                                            fino: fino, elegida: id, ancho: w, alto: h)
+                let p = try e.vistaMascaras(ancho: w, alto: h)[0].partes[0], ancho = abs(p.asa(1)!.x - p.asa(3)!.x), alto = abs(p.asa(2)!.y - p.asa(4)!.y)
+                let ovalo = (ancho * Double(w) - alto * Double(h)) / Double(w)
+                exige(fino ? ovalo > medio : abs(ovalo) < 1e-6, "un paso \(fino ? "de flecha" : "del ratón") en un círculo lo deja \(ancho) × \(alto)")
+            }
+        } else { exige(false, "sin el círculo") }
+        do {
+            _ = try d.arrastrandoMascara(.agarre(AgarreMascara(mascara: id, parte: 3, asa: 0)), desde: .zero, hasta: .zero, elegida: id, ancho: w, alto: h)
+            exige(false, "se arrastró una parte que no existe")
+        } catch let x as CedarError { exige(x.mensaje.contains("parte"), "«\(x.mensaje)»") }
+    } catch { exige(false, "las manos de las máscaras: \(error)") }
+}
+
+/// T069, M4: el pincel de las máscaras.
+func comprobarPincel() {
+    seccion("el pincel de las máscaras (T069): un trazo, borrar, unir y juntar partes")
+    do {
+        let (w, h) = (3000, 2000)
+        var x = Pincel()
+        exige(Pincel.controles.map(\.defecto) == [16, 50, 60, 100] && x.radio == 0.04 && x.duro == 0.5, "de partida, los de Lightcraft: \(x)")
+        exige(Pincel.controles.allSatisfy { $0.id.hasPrefix(Pincel.prefijo) && x.valores[$0.id] == $0.defecto && $0.cuantizar(33.4) == 33 }, "los deslizadores")
+        let neutro = try DocumentoRevelado.neutro()
+        exige(try neutro.radioPincel(ancho: w, alto: h) == 1, "apaisada y entera, el lado largo es el ancho")
+        exige(try neutro.radioPincel(ancho: h, alto: w) == 1.5, "vertical, el lado largo es vez y media el ancho")
+        /// Los trazos de la última parte de la primera máscara.
+        func trazos(_ d: DocumentoRevelado) throws -> [[String: Any]] {
+            let j = try JSONSerialization.jsonObject(with: Data(d.json().utf8)) as? [String: Any]
+            let m = ((j?["develop"] as? [String: Any])?["masks"] as? [[String: Any]])?.first
+            return ((m?["components"] as? [[String: Any]])?.last?["shape"] as? [String: Any])?["strokes"] as? [[String: Any]] ?? []
+        }
+        let recta = [CGPoint(x: 0.25, y: 0.5), CGPoint(x: 0.26, y: 0.5)]
+        x.valores[Pincel.prefijo + "flujo"] = 80
+        let (d, id) = try neutro.pintandoMascara(recta, con: x, borra: false, nombre: "Pincel 1", elegida: nil, ancho: w, alto: h)
+        let t = try trazos(d).first
+        exige(try d.mascaras().map(\.nombre) == ["Pincel 1"] && id == 1, "una máscara nueva, elegida")
+        exige(["size": 0.04, "feather": 50, "flow": 80, "density": 100].allSatisfy { t?[$0.key] as? Double == $0.value } && t?["erase"] as? Bool != true, "el trazo: \(t ?? [:])")
+        exige((t?["points"] as? [[String: Double]])?.last == ["x": 0.26, "y": 0.5], "sus puntos: \(t?["points"] ?? "-")")
+        let (e, _) = try d.pintandoMascara([CGPoint(x: 0.5, y: 0.7)], con: x, borra: true, une: true, nombre: "otra", elegida: id, ancho: w, alto: h)
+        let u = try trazos(e)
+        exige(try e.mascaras().count == 1 && u.count == 2 && u.last?["erase"] as? Bool == true, "borrar en la misma")
+        exige((u.last?["points"] as? [[String: Double]])?.first == ["x": 0.26, "y": 0.5], "⇧ sale del final del anterior")
+        let (f, sigue) = try e.pintandoMascara(recta, con: x, borra: false, nombre: "otra", op: "subtract", elegida: id, ancho: w, alto: h)
+        exige(try f.mascaras().first?.partes.map { "\($0.clase) \($0.operacion)" } == ["brush add", "brush subtract"] && sigue == id, "otra parte, que resta")
+        let (g, _) = try f.arrastrandoMascara(.dibujar(clase: "linear", nombre: "no", op: "intersect"), desde: recta[0], hasta: CGPoint(x: 0.5, y: 0.5), elegida: id, ancho: w, alto: h)
+        exige(try g.mascaras().map { $0.partes.map(\.operacion) } == [["add", "subtract", "intersect"]], "y un degradado que cruza")
+        do { _ = try d.pintandoMascara([], con: x, borra: false, nombre: "", elegida: id, ancho: w, alto: h); exige(false, "un trazo sin puntos") } catch is CedarError {}
+    } catch { exige(false, "el pincel: \(error)") }
+}
+
+/// T069, M5: los rangos de luminancia y de color.
+func comprobarRangos() {
+    seccion("los rangos de las máscaras (T069): el cuentagotas, los valores aparte de los ajustes y los deslizadores")
+    do {
+        let s = try SesionMotor(ruta: fixtures.appendingPathComponent("p3_16.tif").path)
+        let neutro = try DocumentoRevelado.neutro()
+        let (d, id) = try s.elegirRango(neutro, en: CGPoint(x: 0.2, y: 0.8), clase: "colorRange", parte: nil, op: nil, nombre: "Color 1", suma: false, elegida: nil)
+        guard let id, let m = try d.mascaras().first else { exige(false, "sin máscara"); return }
+        exige(m.nombre == "Color 1" && m.partes.map(\.clase) == ["colorRange"] && m.partes[0].rango?.amplitud == 50 && m.partes[0].rango?.muestras == 1, "\(m)")
+        exige(m.ajustes.values.allSatisfy { $0 == 0 } && m.valores.count == m.ajustes.count + 1, "un rango no es un ajuste: \(m.valores)")
+        let (e, _) = try s.elegirRango(d, en: CGPoint(x: 0.8, y: 0.2), clase: "colorRange", parte: 0, op: nil, nombre: "no", suma: true, elegida: id)
+        exige(try e.mascaras().map { $0.partes[0].rango?.muestras } == [2], "⇧ añade otro")
+        let (f, sigue) = try s.elegirRango(e, en: CGPoint(x: 0.5, y: 0.5), clase: "luminanceRange", parte: nil, op: "subtract", nombre: "no", suma: false, elegida: id)
+        guard let dos = try f.mascaras().first, dos.partes.count == 2 else { exige(false, "no hay otra parte"); return }
+        exige(sigue == id && dos.partes[1].operacion == "subtract", "otra parte, que resta")
+        for (k, p) in dos.partes.enumerated() {
+            for c in Mascara.controlesRango(p.clase, parte: k) {
+                let v = c.id.hasSuffix("desde") ? 12.0 : c.id.hasSuffix("hasta") ? 97 : 33
+                let g = try f.fijandoEnMascara(c.id, v, mascara: id, ancho: 60, alto: 40).mascaras()[0]
+                exige(abs((g.valores[c.id] ?? -1) - v) < 1e-9, "\(c.id): pedí \(v) y guarda \(String(describing: g.valores[c.id]))")
+                exige(g.valores.filter { $0.key != c.id } == dos.valores.filter { $0.key != c.id }, "\(c.id) movió otro")
+                exige(g.fila == dos.fila, "\(c.id): la fila cambia al moverlo")
+            }
+        }
+        // los de partida son los de una máscara recién puesta
+        let puesta = try neutro.enmascarando("mask.add", #"{"kind": "luminanceRange"}"#, elegida: nil, ancho: 60, alto: 40).documento.mascaras()[0]
+        exige(Mascara.controlesRango("luminanceRange", parte: 0).allSatisfy { puesta.valores[$0.id] == $0.defecto }, "de partida: \(puesta.valores)")
+        exige(Mascara.controlesRango("linear", parte: 0).isEmpty, "un degradado no es un rango")
+        for malo in ["mascara.rango.0", "mascara.rango.x.desde", "mascara.rango.9.desde", "mascara.rango.0.desde"] {
+            do { _ = try f.fijandoEnMascara(malo, 1, mascara: id, ancho: 60, alto: 40); exige(false, "se aceptó \(malo)") } catch is CedarError {}
+        }
+    } catch { exige(false, "los rangos: \(error)") }
+}
+
+/// T030: la proporción elegida en otra foto, como recuadro de partida en una sin recortar.
+func comprobarProporcionRecordada() {
+    seccion("la proporción recordada al recortar (T030): el recuadro de partida")
+    do {
+        let neutro = try DocumentoRevelado.neutro()
+        // 6.000 × 4.000 a 1,19 : 1: todo el alto y 4.760 de ancho, centrado. En una vertical, 1 : 1,19.
+        for (w, h, esperado) in [(6000, 4000, [4760.0, 4000]), (4000, 6000, [4000, 4760])] {
+            guard let s = try neutro.sugiriendo(.medida([1.19, 1]), ancho: w, alto: h) else { exige(false, "\(w) × \(h): sin recuadro"); continue }
+            let v = try s.vistaRecorte(ancho: w, alto: h)
+            exige(abs(v.recortado[0] - esperado[0]) < 1e-6 && abs(v.recortado[1] - esperado[1]) < 1e-6, "\(w) × \(h): \(v.recortado)")
+            exige(abs(v.rect[0] + v.rect[2] - 1) < 1e-12 && abs(v.rect[1] + v.rect[3] - 1) < 1e-12 && v.proporcion != nil, "centrado y bloqueado: \(v.rect)")
+        }
+        // «Original» es la forma de cada foto, no la de aquella en la que se eligió: entera, y bloqueada.
+        let o = try neutro.sugiriendo(.original, ancho: 4000, alto: 3000)?.vistaRecorte(ancho: 4000, alto: 3000)
+        exige(o?.rect == [0, 0, 1, 1] && o?.proporcion.map { Double($0[0]) / Double($0[1]) } == 4.0 / 3, "original: \(String(describing: o))")
+        // La que se recuerda de un documento, y lo que no toca: una foto ya recortada, girada, bloqueada o restringida.
+        let puesta = try neutro.recortando("crop.aspect", #"{"aspect": "65x24"}"#, ancho: 6000, alto: 4000)
+        exige(try puesta.vistaRecorte(ancho: 6000, alto: 4000).recordada == .medida([65, 24]), "65 × 24")
+        exige(try neutro.vistaRecorte(ancho: 6000, alto: 4000).recordada == nil, "libre no se recuerda")
+        for (orden, p) in [("crop.set", #"{"rect": [0.1, 0, 1, 1]}"#), ("crop.straighten", #"{"angle": 1}"#), ("crop.aspect", #"{"aspect": "original"}"#),
+                           ("develop.merge", #"{"settings": {"geometry": {"constrain_crop": true}}}"#)] {
+            let d = try neutro.recortando(orden, p, ancho: 6000, alto: 4000)
+            exige(try d.sugiriendo(.medida([1, 1]), ancho: 6000, alto: 4000) == nil, "\(orden) \(p): tocada, y se le sugiere un recuadro")
+        }
+        let girada = try neutro.recortando("photo.rotateRight", ancho: 6000, alto: 4000)
+        let g = try girada.sugiriendo(.medida([1.19, 1]), ancho: 6000, alto: 4000)?.vistaRecorte(ancho: 6000, alto: 4000)
+        exige(g.map { abs($0.recortado[1] - 4760) < 1e-6 } == true, "la foto girada a vertical sigue sin recortar: \(String(describing: g?.recortado))")
+    } catch { exige(false, "\(error)") }
+}
+
+/// T030: las asas del recorte con el teclado. Lo esperado, contado aquí o por el motor.
+func comprobarAsasConTeclado() {
+    seccion("las asas del recorte con el teclado (T030)")
+    var g = SystemRandomNumberGenerator()
+    do {
+        let neutro = try DocumentoRevelado.neutro()
+        // El orden de Tab, visto en pantalla: el recorte entero y, desde la esquina de arriba a la izquierda, en el sentido del reloj.
+        let recto = try neutro.recortando("crop.set", #"{"rect": [0.3, 0.3, 0.6, 0.65]}"#, ancho: 3000, alto: 2000)
+        let espejo = try recto.recortando("photo.flipHorizontal", ancho: 3000, alto: 2000)
+        let vr = try recto.vistaRecorte(ancho: 3000, alto: 2000), ve = try espejo.vistaRecorte(ancho: 3000, alto: 2000)
+        exige(vr.ordenAsas == [8, 0, 4, 1, 5, 2, 6, 3, 7], "el orden de Tab: \(vr.ordenAsas)")
+        exige(ve.ordenAsas == [8, 1, 4, 0, 7, 3, 6, 2, 5], "el de una foto volteada: \(ve.ordenAsas)")
+        exige(vr.asaSiguiente(de: nil) == 8 && vr.asaSiguiente(de: nil, atras: true) == 7, "la primera con Tab es el recorte entero, y con ⇧Tab, la última")
+        exige(vr.asaSiguiente(de: 8) == 0 && vr.asaSiguiente(de: 7) == 8 && vr.asaSiguiente(de: 8, atras: true) == 7, "las vueltas")
+        // El paso: un 0,1 % del lado largo, igual en píxeles a lo ancho y a lo alto (3 px en una foto de 3.000).
+        let derecha = vr.pasoAsa(2, dx: 1, dy: 0), abajo = vr.pasoAsa(8, dx: 0, dy: -10)
+        exige(abs(derecha.dx * 3000 - 3) < 1e-9 && derecha.dy == 0 && abs(abajo.dy * 2000 + 30) < 1e-9 && abajo.dx == 0, "el paso: \(derecha) y \(abajo)")
+        // Con recortes al azar: Tab da la vuelta en el sentido del reloj, y el asa va hacia donde apunta la flecha: una esquina libre y el
+        // recorte entero, el paso justo; con candado, el paso por la diagonal; un lado, lo que le toque. Si topa con la foto, no se juzga.
+        var mal: [String] = [], probadas = 0, conCandado = 0, topan = 0, alReves = 0
+        for n in 0..<120 {
+            let x0 = Double.random(in: 0.1...0.45, using: &g), y0 = Double.random(in: 0.1...0.45, using: &g)
+            var d = try neutro.recortando("crop.set", "{\"rect\": [\(x0), \(y0), \(x0 + .random(in: 0.15...0.4, using: &g)), \(y0 + .random(in: 0.15...0.4, using: &g))]}", ancho: 3000, alto: 2000)
+            if n % 3 > 0 { d = try d.recortando("crop.straighten", "{\"angle\": \(Double.random(in: -44...44, using: &g))}", ancho: 3000, alto: 2000) }
+            if n % 2 == 0 { d = try d.recortando("crop.aspect", #"{"aspect": "toggle"}"#, ancho: 3000, alto: 2000) }
+            for o in ["photo.flipHorizontal", "photo.flipVertical", "photo.rotateRight"] where Bool.random(using: &g) { d = try d.recortando(o, ancho: 3000, alto: 2000) }
+            let v = try d.vistaRecorte(ancho: 3000, alto: 2000), tam = CGSize(width: v.tamano[0], height: v.tamano[1])
+            let c = v.centro(en: tam), vuelta = v.ordenAsas.dropFirst().map { v.asas(en: tam)[$0] }
+            let giros = vuelta.indices.map { i in
+                let a = vuelta[i], b = vuelta[(i + 1) % 8]
+                return (a.x - c.x) * (b.y - c.y) - (a.y - c.y) * (b.x - c.x)
+            }
+            let enElBorde = v.cuadro.joined().contains { $0 < 1e-4 || $0 > 1 - 1e-4 }
+            if Set(v.ordenAsas).count != 9 || giros.contains(where: { $0 <= 0 }) { alReves += 1 }
+            for asa in 0...8 {
+                for (dx, dy) in [(1.0, 0.0), (-1, 0), (0, 1), (0, -1), (10, 0), (0, -10)] {
+                    let de = v.lugar(asa: asa), paso = v.pasoAsa(asa, dx: dx, dy: dy)
+                    let s = try d.alRecorte(de, angulo: v.angulo, ancho: 3000, alto: 2000)
+                    let a = try d.alRecorte(CGPoint(x: de.x + paso.dx, y: de.y + paso.dy), angulo: v.angulo, ancho: 3000, alto: 2000)
+                    let r = try d.recortando("crop.drag", "{\"handle\": \(asa), \"from\": [\(s.x), \(s.y)], \"to\": [\(a.x), \(a.y)], \"start\": \(v.rect), \"keepRatio\": false}",
+                                             ancho: 3000, alto: 2000).vistaRecorte(ancho: 3000, alto: 2000)
+                    if r.cuadro.joined().contains(where: { $0 < 1e-4 || $0 > 1 - 1e-4 }) { topan += 1; continue }
+                    let q = r.lugar(asa: asa)
+                    let mx = (q.x - de.x) * tam.width, my = (q.y - de.y) * tam.height
+                    let candado = v.proporcion != nil && asa < 4, largo = hypot(mx, my), pide = 3 * abs(dx + dy)
+                    probadas += 1
+                    if candado { conCandado += 1 }
+                    // Una centésima de píxel de holgura. Un recorte que ya tocaba el borde puede quedarse corto sin acabar en él (25-dic: 5 de
+                    // 130.000): se le pide que no se pase ni vaya al revés.
+                    let bien = mx * dx + my * dy > -0.01 && (enElBorde && largo < pide + 0.01 || (candado ? abs(largo - pide) < 0.01
+                        : (4..<8).contains(asa) ? largo < pide + 0.01 : hypot(mx - 3 * dx, my - 3 * dy) < 0.01))
+                    if !bien { mal.append("asa \(asa), flecha (\(dx), \(dy)): fue a (\(mx), \(my)); ángulo \(v.angulo), candado \(v.proporcion != nil)") }
+                }
+            }
+        }
+        exige(alReves == 0, "Tab no va en el sentido del reloj en \(alReves) de 120 recortes")
+        exige(mal.isEmpty, "\(mal.count) de \(probadas) flechas no mueven el asa lo que toca: \(mal.prefix(3))")
+        exige(probadas > 3000 && conCandado > 500, "sólo \(probadas) flechas sin topar, \(conCandado) con candado; topan \(topan)")
+    } catch { exige(false, "T030, las asas con el teclado: \(error)") }
+}
+
+/// T030: los letreros de la herramienta de recorte y su cursor. Lo esperado, contado aquí o por el motor.
+func comprobarLetrerosYCursores() {
+    seccion("los letreros y el cursor de la herramienta de recorte (T030)")
+    exige(GiroRecorte.texto(0) == "0,00°" && GiroRecorte.texto(-0.001) == "0,00°", "un cero, siempre igual: \(GiroRecorte.texto(-0.001))")
+    exige(GiroRecorte.texto(2.5) == "+2,50°" && GiroRecorte.texto(-12.254) == "-12,25°", "\(GiroRecorte.texto(2.5)) y \(GiroRecorte.texto(-12.254))")
+    var g = SystemRandomNumberGenerator()
+    // Al lado del puntero, abajo a la derecha; sin sitio, al otro lado.
+    let caja = CGRect(x: 100, y: 50, width: 400, height: 300), t = CGSize(width: 90, height: 22)
+    exige(LetreroRecorte.sitio(CGPoint(x: 200, y: 100), tam: t, en: caja) == CGRect(x: 218, y: 114, width: 90, height: 22), "abajo a la derecha")
+    exige(LetreroRecorte.sitio(CGPoint(x: 490, y: 340), tam: t, en: caja) == CGRect(x: 382, y: 304, width: 90, height: 22), "arriba a la izquierda")
+    exige(LetreroRecorte.sitio(CGPoint(x: 200, y: 100), tam: t, en: caja, escala: 0.5) == CGRect(x: 209, y: 107, width: 90, height: 22),
+          "la separación va en puntos de pantalla")
+    var fuera = 0
+    for _ in 0..<2000 {
+        let c = CGRect(x: .random(in: -500...500, using: &g), y: .random(in: -500...500, using: &g),
+                       width: .random(in: 60...2000, using: &g), height: .random(in: 30...2000, using: &g))
+        let s = CGSize(width: .random(in: 10...60, using: &g), height: .random(in: 8...30, using: &g))
+        let p = CGPoint(x: .random(in: -3000...3000, using: &g), y: .random(in: -3000...3000, using: &g))
+        if !c.insetBy(dx: -1e-6, dy: -1e-6).contains(LetreroRecorte.sitio(p, tam: s, en: c)) { fuera += 1 }
+    }
+    exige(fuera == 0, "el letrero se sale de lo visible en \(fuera) de 2.000")
+    exige(LetreroRecorte.sitio(CGPoint(x: 5, y: 5), tam: CGSize(width: 90, height: 22), en: CGRect(x: 0, y: 0, width: 40, height: 10)).origin == .zero,
+          "sin sitio, desde la esquina")
+    do {
+        let neutro = try DocumentoRevelado.neutro()
+        let tam = CGSize(width: 300, height: 200)
+        var distintos = 0, probados = 0, sinGiro: [VistaRecorte] = []
+        for angulo in [0, 17.5, -38] {
+            for ordenes in [[], ["photo.flipHorizontal"], ["photo.rotateRight"], ["photo.flipVertical", "photo.rotateRight"]] {
+                var d = try neutro.recortando("crop.set", #"{"rect": [0.3, 0.3, 0.6, 0.65]}"#, ancho: 3000, alto: 2000)
+                d = try d.recortando("crop.straighten", "{\"angle\": \(angulo)}", ancho: 3000, alto: 2000)
+                for o in ordenes { d = try d.recortando(o, ancho: 3000, alto: 2000) }
+                let v = try d.vistaRecorte(ancho: 3000, alto: 2000)
+                if angulo == 0 { sinGiro.append(v) }
+                exige(v.textoTamano == "\(Int(v.recortado[0].rounded())) × \(Int(v.recortado[1].rounded())) px", "\(v.textoTamano)")
+                // Lo que se ve y lo que hará el clic: el mismo reparto que `pulsacion` con el punto llevado al recorte por el motor.
+                for _ in 0..<150 {
+                    let p = CGPoint(x: .random(in: 0...300, using: &g), y: .random(in: 0...200, using: &g))
+                    let s = try d.alRecorte(CGPoint(x: p.x / 300, y: p.y / 200), angulo: v.angulo, ancho: 3000, alto: 2000)
+                    // En el filo mismo del recorte, las dos cuentas pueden redondear distinto.
+                    let filo = min(abs(s.x - v.rect[0]), abs(s.x - v.rect[2]), abs(s.y - v.rect[1]), abs(s.y - v.rect[3])) < 1e-6
+                    if filo { continue }
+                    probados += 1
+                    let clic = v.pulsacion(en: p, tam: tam, tolerancia: 12, dentro: v.contiene(s))
+                    let casa = switch (clic, v.cursor(en: p, tam: tam, tolerancia: 12)) {
+                    case (.asa(8), .mover), (.girar, .girar): true
+                    case let (.asa(i), .estirar(e)): i < 8 && e == v.direccion(asa: i, en: tam)
+                    default: false
+                    }
+                    if !casa { distintos += 1 }
+                }
+            }
+        }
+        exige(probados > 1500 && distintos == 0, "el cursor no dice lo que hará el clic en \(distintos) de \(probados)")
+        // La dirección de cada asa, por cómo se ve: sin girar, las esquinas en diagonal y los lados rectos; un volteo cambia las
+        // diagonales entre sí (el asa 0 pasa a verse arriba a la derecha).
+        let derecho: [DireccionCursor] = [.noroesteSureste, .noresteSuroeste, .noroesteSureste, .noresteSuroeste, .vertical, .horizontal, .vertical, .horizontal]
+        exige((0..<8).map { sinGiro[0].direccion(asa: $0, en: tam) } == derecho, "sin girar: \((0..<8).map { sinGiro[0].direccion(asa: $0, en: tam) })")
+        for v in sinGiro {
+            for i in 0..<8 {
+                let h = v.asas(en: tam)[i], c = v.centro(en: tam)
+                let dx = abs(h.x - c.x) > 1e-6, dy = abs(h.y - c.y) > 1e-6
+                let vista: DireccionCursor = dx && dy ? ((h.x - c.x) * (h.y - c.y) > 0 ? .noroesteSureste : .noresteSuroeste) : (dx ? .horizontal : .vertical)
+                exige(v.direccion(asa: i, en: tam) == vista, "asa \(i): \(v.direccion(asa: i, en: tam)) y se ve \(vista)")
+            }
+        }
+        // Un recorte cuadrado en pantalla girado 45° enseña sus esquinas en vertical y en horizontal, y sus lados en diagonal.
+        let cuadrado = try neutro.recortando("crop.set", #"{"rect": [0.4, 0.35, 0.6, 0.65]}"#, ancho: 3000, alto: 2000)
+            .recortando("crop.straighten", #"{"angle": 45}"#, ancho: 3000, alto: 2000).vistaRecorte(ancho: 3000, alto: 2000)
+        let esquinas = Set((0..<4).map { cuadrado.direccion(asa: $0, en: tam) }), lados = Set((4..<8).map { cuadrado.direccion(asa: $0, en: tam) })
+        exige(esquinas == [.vertical, .horizontal] && lados == [.noroesteSureste, .noresteSuroeste], "a 45°: \(esquinas) y \(lados)")
+        // 0,3 × 1.333 son 399,9 píxeles: se exportan 400.
+        let quebrado = try neutro.recortando("crop.set", #"{"rect": [0.1, 0.1, 0.4, 0.6]}"#, ancho: 1333, alto: 1000).vistaRecorte(ancho: 1333, alto: 1000)
+        exige(quebrado.textoTamano == "400 × 500 px", "399,9 × 500: \(quebrado.textoTamano)")
+        // Una panorámica estrecha, de 240 × 20 en pantalla: sus esquinas siguen estirando en diagonal.
+        let ancha = try neutro.recortando("crop.set", #"{"rect": [0.1, 0.45, 0.9, 0.55]}"#, ancho: 3000, alto: 2000).vistaRecorte(ancho: 3000, alto: 2000)
+        exige((0..<8).map { ancha.direccion(asa: $0, en: tam) } == derecho, "alargado: \((0..<8).map { ancha.direccion(asa: $0, en: tam) })")
+        // El cursor de girar mira hacia fuera desde el borde más cercano (los casos de Lightcraft): arriba, 0; derecha, 90°;
+        // abajo, 180°; en una esquina, 45°; y dentro, arrastrando de vuelta, sigue mirando hacia fuera.
+        let q = [CGPoint(x: 100, y: 100), CGPoint(x: 300, y: 100), CGPoint(x: 300, y: 300), CGPoint(x: 100, y: 300)]
+        let cerca = { (a: Double, b: Double) in abs(GiroRecorte.arcoCorto(a - b)) < 1e-6 }
+        for (p, dentro, r) in [((200, 60), false, 0), ((340, 200), false, 90), ((200, 340), false, 180), ((60, 200), false, -90),
+                               ((340, 60), false, 45), ((200, 110), true, 0)] as [((Double, Double), Bool, Double)] {
+            let a = GiroRecorte.haciaFuera(CGPoint(x: p.0, y: p.1), esquinas: q, dentro: dentro)
+            exige(cerca(a, r * .pi / 180), "en \(p), \(a * 180 / .pi)° y no \(r)°")
+        }
+        exige(GiroRecorte.haciaFuera(CGPoint(x: 200, y: 100), esquinas: q, dentro: false) == 0, "en el mismo borde")
+    } catch { exige(false, "\(error)") }
 }
 
 func comprobarVistaRecorte() {
@@ -1795,7 +2409,7 @@ func comprobarGeometria() {
         exige(nada == nil && igual == neutro, "más allá de 5°, el «Auto» no debe hallar nada ni cambiar el documento")
         // La perspectiva: en vertical no hay verticales, así que nivela y lo dice en español; «Sin corrección», sin nota.
         let (pv, nota) = try s.perspectiva(neutro, modo: "vertical")
-        exige(nota == "Sin corrección vertical: hay pocas líneas rectas. En su lugar, se niveló la foto.", "nota: \(nota ?? "ninguna")")
+        exige(nota == "Sin corrección vertical: hay pocas líneas rectas. En su lugar, se niveló la foto. Prueba con «Guiada»: dibuja dos líneas sobre lo que debería ser vertical.", "nota: \(nota ?? "ninguna")")
         exige(try pv.vistaRecorte(ancho: 1800, alto: 1200).perspectiva == "vertical", "el modo no quedó en el documento")
         let (po, sinNota) = try s.perspectiva(pv, modo: "off")
         let modoOff = try po.vistaRecorte(ancho: 1800, alto: 1200).perspectiva
@@ -1804,6 +2418,33 @@ func comprobarGeometria() {
             _ = try s.perspectiva(neutro, modo: "torcida")
             exige(false, "se aceptó un modo desconocido")
         } catch let e as CedarError { exige(e.mensaje.contains("geometry.upright"), "«\(e.mensaje)»") }
+        // La guiada (T034): dos líneas torcidas quedan derechas; un clic coge el extremo o la línea, y mover y quitar dejan las demás.
+        let (an, al) = (1800, 1200), lienzo = CGSize(width: 900, height: 600)
+        let punto = { (x: Double, y: Double) in CGPoint(x: x, y: y) }
+        exige(try neutro.vistaLineas(ancho: an, alto: al).isEmpty, "sin perspectiva guiada hay líneas")
+        let una = try neutro.conLinea(.dibujar(punto(0.25, 0.1), punto(0.3, 0.9)), ancho: an, alto: al)
+        let dos = try una.conLinea(.dibujar(punto(0.75, 0.1), punto(0.7, 0.9)), ancho: an, alto: al)
+        let l = try dos.vistaLineas(ancho: an, alto: al)
+        exige(try dos.vistaRecorte(ancho: an, alto: al).perspectiva == "guided", "dibujar no deja la perspectiva en guiada")
+        exige(l.count == 2 && l.allSatisfy { x in x.a.flatMap { a in x.b.map { abs(a.x - $0.x) < 1e-9 && abs(a.y - $0.y) > 0.5 } } == true }, "las líneas no quedan derechas: \(l)")
+        if l.count == 2, let a = l[1].a, let b = l[1].b {
+            let toca = { (p: CGPoint) in try dos.agarreLinea(en: p, lienzo: lienzo, tolerancia: 8, ancho: an, alto: al) }
+            exige(try toca(b) == AgarreLinea(linea: 1, extremo: 1), "el extremo no se coge")
+            exige(try toca(punto(a.x, (a.y + b.y) / 2)) == AgarreLinea(linea: 1, extremo: nil), "la línea no se coge por el medio")
+            exige(try toca(punto(0.5, 0.5)) == nil, "se coge una línea donde no la hay")
+            let movida = try dos.conLinea(.mover(AgarreLinea(linea: 1, extremo: 1), a: punto(b.x + 0.02, b.y)), ancho: an, alto: al)
+            let lm = try movida.vistaLineas(ancho: an, alto: al)
+            exige(movida != dos && lm.count == 2, "mover un extremo no cambia nada, o pierde líneas: \(lm)")
+        }
+        exige(try dos.conLinea(.quitar(0), ancho: an, alto: al).vistaLineas(ancho: an, alto: al).count == 1, "quitar una no deja la otra")
+        exige(try una.conLinea(.dibujar(punto(0.5, 0.5), punto(0.505, 0.505)), ancho: an, alto: al) == una, "una línea de medio punto se guarda")
+        // Tab recorre los extremos y da la vuelta; ⇧Tab, al revés.
+        var g = AgarreLinea(linea: 0, extremo: -1), vuelta: [[Int]] = []
+        for atras in [false, false, false, false, false, true, true] {
+            g = g.siguiente(entre: 2, atras: atras)
+            vuelta.append([g.linea, g.extremo ?? -1])
+        }
+        exige(vuelta == [[0, 0], [0, 1], [1, 0], [1, 1], [0, 0], [1, 1], [1, 0]], "Tab entre los extremos: \(vuelta)")
         // «Restringir al recorte» y un deslizador de geometría, por la frontera del recorte: girar la foto encoge el recorte.
         var r = try neutro.recortando("develop.merge", #"{"settings": {"geometry": {"constrain_crop": true}}}"#, ancho: 3000, alto: 2000)
         r = try r.recortando("develop.set", #"{"control": "geometry.rotate", "value": 6.5}"#, ancho: 3000, alto: 2000)
@@ -1817,10 +2458,10 @@ func comprobarGeometria() {
                                    (-3.456, [false, false], 3.46), (.nan, [false, false], 0)] {
             exige(GiroRecorte.conLinea(grados: g, volteo: vol) == esperado, "línea a \(g)° \(vol): \(GiroRecorte.conLinea(grados: g, volteo: vol))")
         }
-        // El inspector enseña «Geometría» con sus siete deslizadores, por el recorte, y los cinco modos de la perspectiva.
+        // El inspector enseña «Geometría» con sus siete deslizadores, por el recorte, y los seis modos de la perspectiva.
         let sec = try SeccionInspector.de(material: "digital").first { $0.id == "geometria" }
         exige(sec?.porElRecorte == true && sec?.controles.count == 7, "«Geometría»: \(sec?.controles.map(\.id) ?? [])")
-        exige(sec?.perspectiva?.map(\.id) == ["off", "auto", "level", "vertical", "full"], "modos: \(sec?.perspectiva?.map(\.id) ?? [])")
+        exige(sec?.perspectiva?.map(\.id) == ["off", "auto", "level", "vertical", "full", "guided"], "modos: \(sec?.perspectiva?.map(\.id) ?? [])")
         // T034: «Óptica» también va por el recorte (deforma la foto); las demás secciones, no.
         let porElRecorte = try SeccionInspector.de(material: "digital").filter { $0.porElRecorte == true }.map(\.id)
         exige(porElRecorte == ["optica", "geometria"], "por el recorte: \(porElRecorte)")
@@ -1848,4 +2489,241 @@ func comprobarGuias() {
             exige(false, "se aceptó una guía desconocida")
         } catch let e as CedarError { exige(e.mensaje.contains("rejilla"), "«\(e.mensaje)»") }
     } catch { exige(false, "las guías: \(error)") }
+}
+
+func comprobarRepartoDeContactos() {
+    seccion("el reparto de la hoja de contactos (T077, H2 y H3): de 1 a 200 fotos de cualquier forma, dentro, sin pisarse ni deformarse")
+    var azar: UInt64 = 77
+    func medida() -> Double { azar = azar &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407; return Double(40 + Int(azar >> 33) % 3000) }
+    let apaisada = CGSize(width: 3000, height: 2000), vertical = CGSize(width: 2000, height: 3000)
+    let carretes: [(String, [CGSize?])] = [
+        ("apaisadas", (0..<200).map { _ in apaisada }), ("verticales", (0..<200).map { _ in vertical }),
+        ("una vertical de cada siete", (0..<200).map { $0 % 7 == 3 ? vertical : apaisada }),
+        ("de cualquier forma, y huecos", (0..<200).map { $0 % 11 == 5 ? nil : CGSize(width: medida(), height: medida()) }),
+    ]
+    for (nombre, papel) in [("A4", CGSize(width: 595.28, height: 841.89)), ("Carta", CGSize(width: 612, height: 792))] {
+        // Los márgenes, los 44 puntos de la cabecera y los 14 del número de página, escritos aquí: si cambian, que se note.
+        let libre = CGRect(x: 28, y: 28 + 14, width: papel.width - 56, height: papel.height - 56 - 44 - 14).insetBy(dx: -0.01, dy: -0.01)
+        for (cuales, todas) in carretes {
+            var malas: [String] = [], anterior = Double.infinity
+            for n in 1...200 {
+                let formas = Array(todas.prefix(n)), c = HojaContactos.casillas(formas, papel: papel)
+                guard c.count == n else { malas.append("\(n): \(c.count) casillas"); continue }
+                let lado = c[0].pie.width
+                if lado > anterior + 1e-9 { malas.append("\(n): crecen (\(anterior) → \(lado))") }
+                anterior = lado
+                // Las páginas, seguidas desde la primera y sin ninguna vacía.
+                let paginas = c.map(\.pagina)
+                if paginas != paginas.sorted() || Set(paginas).count != paginas[n - 1] + 1 || paginas[0] != 0 { malas.append("\(n): páginas \(Set(paginas).sorted())") }
+                for (i, a) in c.enumerated() {
+                    let f = formas[i] ?? apaisada
+                    // Sin deformarse, todas con el mismo lado mayor, centradas en su columna y apoyadas en su número.
+                    if abs(a.marco.width * f.height - a.marco.height * f.width) > 1e-6 * f.width * f.height || abs(max(a.marco.width, a.marco.height) - lado) > 1e-6
+                        || abs(a.marco.midX - a.pie.midX) > 1e-6 || abs(a.marco.minY - a.pie.maxY) > 1e-6 { malas.append("\(n), \(i): \(f) en \(a)") }
+                    if !libre.contains(a.marco.union(a.pie)) { malas.append("\(n), \(i): se sale") }
+                    for b in c[(i + 1)...] where b.pagina == a.pagina && a.marco.union(a.pie).insetBy(dx: 1e-6, dy: 1e-6).intersects(b.marco.union(b.pie)) {
+                        malas.append("\(n): la \(i) pisa otra")
+                    }
+                    guard i > 0 else { continue }
+                    // En orden de lectura: a la derecha en la misma fila, o en una de más abajo, o en otra página porque ya no cabía.
+                    let z = c[i - 1]
+                    let mismaFila = z.pagina == a.pagina && a.pie.minX > z.pie.maxX && a.pie.minY == z.pie.minY
+                    let filaSiguiente = z.pagina == a.pagina && a.pie.minX == 28 && a.marco.maxY < z.pie.minY
+                    let otraPagina = z.pagina + 1 == a.pagina && a.pie.minX == 28
+                    if !(mismaFila || filaSiguiente || otraPagina) { malas.append("\(n), \(i): fuera de orden") }
+                    if otraPagina {
+                        let fila = c[i...].prefix { $0.pie.minY == a.pie.minY && $0.pagina == a.pagina }.map(\.marco.height).max() ?? 0
+                        if z.pie.minY - 6 - fila - 13 > libre.minY + 0.02 { malas.append("\(n), \(i): otra página y aún cabía") }
+                    }
+                }
+            }
+            exige(malas.isEmpty, "\(nombre), \(cuales): \(malas.count) fallos: \(malas.prefix(4))")
+            func lado(_ n: Int) -> Double { HojaContactos.casillas(Array(todas.prefix(n)), papel: papel)[0].pie.width }
+            for n in [24, 36, 37, 40] {
+                exige(HojaContactos.casillas(Array(todas.prefix(n)), papel: papel).last?.pagina == 0, "\(nombre), \(cuales): \(n) no caben en una página")
+            }
+            // 25 mm: por debajo ya no se juzga una foto.
+            exige(lado(12) > lado(36) * 1.2 && lado(40) > 25 / 25.4 * 72, "\(nombre), \(cuales): con 12, \(lado(12)) puntos; con 36, \(lado(36)); con 40, \(lado(40))")
+        }
+    }
+    let a4 = CGSize(width: 595.28, height: 841.89)
+    exige(HojaContactos.casillas([], papel: a4).isEmpty, "ninguna foto, ninguna casilla")
+    // Un carrete normal, de 36 apaisadas, a cinco columnas: 36 mm de ancho, el tamaño del negativo.
+    let normal = HojaContactos.casillas(Array(repeating: apaisada, count: 36), papel: a4)[0].marco.width * 25.4 / 72
+    exige(abs(normal - 36.4) < 0.1, "un carrete de 36 apaisadas sale a \(normal) mm")
+}
+
+/// Los JPEG que lleva una página de un PDF, tal cual, por orden de su nombre en ella.
+func jpegsDePagina(_ p: CGPDFPage) -> [Data] {
+    guard let d = p.dictionary else { return [] }
+    var recursos: CGPDFDictionaryRef?, objetos: CGPDFDictionaryRef?
+    guard CGPDFDictionaryGetDictionary(d, "Resources", &recursos), let recursos, CGPDFDictionaryGetDictionary(recursos, "XObject", &objetos),
+          let objetos else { return [] }
+    var out: [(String, Data)] = []
+    CGPDFDictionaryApplyBlock(objetos, { clave, objeto, _ in
+        var s: CGPDFStreamRef?, f = CGPDFDataFormat.raw
+        if CGPDFObjectGetValue(objeto, .stream, &s), let s, let datos = CGPDFStreamCopyData(s, &f), f == .jpegEncoded {
+            out.append((String(cString: clave), datos as Data))
+        }
+        return true
+    }, nil)
+    return out.sorted { $0.0.localizedStandardCompare($1.0) == .orderedAscending }.map(\.1)
+}
+
+func comprobarHojaDeContactos() {
+    seccion("la hoja de contactos en PDF (T077): lo exportado de cada foto, en su sitio y con su número; huecos, y sin perder la que había")
+    do {
+        let fm = FileManager.default
+        let dir = tmp.appendingPathComponent("t077"), reveladas = dir.appendingPathComponent("reveladas"), destino = dir.appendingPathComponent("hoja.pdf")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Cuatro fotos distintas, una de ellas con otro revelado y otra girada (sale en vertical).
+        let neutro = try DocumentoRevelado.neutro()
+        let sCamara = try SesionMotor(ruta: fixtures.appendingPathComponent("meta_camara.jpg").path)
+        let girada = try neutro.recortando("photo.rotateRight", "{}", ancho: Int(sCamara.info.width), alto: Int(sCamara.info.height))
+        let nombres: [(String, any DocumentoMotor)] = [("srgb_q90.jpg", neutro), ("meta_camara.jpg", girada), ("p3_16.tif", neutro),
+                                                       ("srgb_q90.jpg", try neutro.conPreset("lc.vivid-pop", cantidad: 100))]
+        let inf = try exportarLote(nombres.map { (fixtures.appendingPathComponent($0.0).path, $0.1) }, a: reveladas.path, receta: try HojaContactos.receta())
+        let salidas = inf.entradas.compactMap { e -> InformeExportacion? in if case let .exportada(r) = e.resultado { r } else { nil } }
+        exige(salidas.count == 4, "no se revelaron las cuatro: \(inf.entradas.map(\.resultado))")
+        exige(salidas.allSatisfy { max($0.width, $0.height) <= 800 && $0.profile?.contains("sRGB") == true && ($0.metadata ?? []).allSatisfy { $0 == "resolution" } },
+              "tamaño, perfil o metadatos: \(salidas.map { "\($0.width)×\($0.height) \($0.profile ?? "") \($0.metadata ?? [])" })")
+        // Una foto grande sale a 800 de lado mayor; las de arriba, que son más pequeñas, no se amplían.
+        let grande = dir.appendingPathComponent("grande.tif")
+        var rampa = [UInt16](repeating: 30000, count: 1800 * 1200 * 4)
+        for i in 0..<(1800 * 1200) { rampa[i * 4] = UInt16(i % 1800 * 36); rampa[i * 4 + 1] = UInt16(i / 1800 * 54) }
+        try escribirTiff16(rampa, 1800, 1200, en: grande)
+        let reducida = try exportarLote([(grande.path, neutro)], a: dir.appendingPathComponent("grande").path, receta: try HojaContactos.receta())
+        if case let .exportada(r) = reducida.entradas[0].resultado { exige(r.width == 800 && r.height == 533, "la grande, a \(r.width)×\(r.height)") } else {
+            exige(false, "la grande: \(reducida.entradas[0].resultado)")
+        }
+        exige(salidas[0].width == 240, "una pequeña se amplió a \(salidas[0].width)")
+        var fotos = zip(salidas, ["1", "2", "2A", "12"]).map { HojaContactos.Foto(imagen: URL(fileURLWithPath: $0.path), pie: $1) }
+        fotos.append(HojaContactos.Foto(imagen: nil, pie: "13"))
+        let a4 = CGSize(width: 595.28, height: 841.89)
+        try HojaContactos.escribir(titulo: "Carrete de prueba", datos: "Kodak Tri-X 400 · expuesta a 800", fotos: fotos, papel: a4, en: destino)
+        guard let doc = PDFDocument(url: destino), let hoja = doc.page(at: 0), let cg = hoja.pageRef else { exige(false, "no es un PDF"); return }
+        exige(doc.pageCount == 1 && cg.getBoxRect(.mediaBox).size == a4, "\(doc.pageCount) páginas de \(cg.getBoxRect(.mediaBox).size)")
+        let todo = doc.string ?? ""
+        exige(todo.contains("Carrete de prueba") && todo.contains("Kodak Tri-X 400 · expuesta a 800"), "la cabecera no se puede buscar: «\(todo)»")
+        exige(!todo.contains("1 de 1"), "una sola página, numerada")
+
+        // H1: los mismos JPEG, sin comprimirlos otra vez, y dibujados cada uno en su casilla.
+        let exportados = try salidas.map { try Data(contentsOf: URL(fileURLWithPath: $0.path)) }
+        exige(Set(jpegsDePagina(cg)) == Set(exportados), "el PDF no lleva los JPEG exportados: \(jpegsDePagina(cg).map(\.count)) y \(exportados.map(\.count))")
+        let formas = salidas.map { Optional(CGSize(width: $0.width, height: $0.height)) }
+        let sitio = HojaContactos.casillas(formas + [nil], papel: a4), k = 3.0
+        func lienzo(_ w: Int, _ h: Int) -> CGContext {
+            let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            c.interpolationQuality = .high
+            c.setFillColor(CGColor(gray: 1, alpha: 1))
+            c.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            return c
+        }
+        func muestras(_ i: CGImage) -> [UInt8] {
+            let c = lienzo(i.width, i.height)
+            c.draw(i, in: CGRect(x: 0, y: 0, width: i.width, height: i.height))
+            return Array(UnsafeRawBufferPointer(start: c.data!, count: i.width * i.height * 4))
+        }
+        let dibujada = lienzo(Int(a4.width * k), Int(a4.height * k))
+        dibujada.scaleBy(x: k, y: k)
+        dibujada.drawPDFPage(cg)
+        let pagina = dibujada.makeImage()!
+        func diferencia(_ foto: Int, en casilla: Int) -> Double {
+            let img = CGImageSourceCreateImageAtIndex(CGImageSourceCreateWithURL(fotos[foto].imagen! as CFURL, nil)!, 0, nil)!
+            let r = sitio[casilla].marco
+            // Dos píxeles hacia dentro: en el borde se mezcla con el papel.
+            let px = CGRect(x: r.minX * k, y: Double(pagina.height) - r.maxY * k, width: r.width * k, height: r.height * k).integral.insetBy(dx: 2, dy: 2)
+            let sola = lienzo(pagina.width, pagina.height)
+            sola.scaleBy(x: k, y: k)
+            sola.draw(img, in: r)
+            let a = muestras(pagina.cropping(to: px)!), b = muestras(sola.makeImage()!.cropping(to: px)!)
+            return zip(a, b).reduce(0.0) { $0 + abs(Double($1.0) - Double($1.1)) } / Double(a.count) * 4 / 3
+        }
+        for i in 0..<4 {
+            exige(diferencia(i, en: i) <= 3, "la foto \(i) no es la exportada: a \(diferencia(i, en: i)) niveles")
+            exige(hoja.selection(for: sitio[i].pie)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) == fotos[i].pie,
+                  "el pie de la \(i): «\(hoja.selection(for: sitio[i].pie)?.string ?? "")»")
+        }
+        // Control de la medida: otra foto en esa casilla se nota.
+        exige(diferencia(2, en: 0) > 10, "la medida no distingue una foto de otra: \(diferencia(2, en: 0))")
+        exige(salidas[1].height > salidas[1].width, "la girada no sale en vertical: \(salidas[1].width)×\(salidas[1].height)")
+
+        // H4: la que falta deja su hueco, con su número.
+        exige(hoja.selection(for: sitio[4].marco)?.string?.contains("No se pudo revelar") == true, "el hueco no lo dice: «\(hoja.selection(for: sitio[4].marco)?.string ?? "")»")
+        exige(hoja.selection(for: sitio[4].pie)?.string?.contains("13") == true, "el hueco, sin número")
+
+        // Si algo falla, la hoja que había sigue ahí y no queda nada a medias.
+        let buena = try Data(contentsOf: destino)
+        let rota = dir.appendingPathComponent("rota.jpg")
+        try Data("no es una foto".utf8).write(to: rota)
+        do {
+            try HojaContactos.escribir(titulo: "Otra", datos: "", fotos: fotos + [.init(imagen: rota, pie: "14")], papel: a4, en: destino)
+            exige(false, "se aceptó una foto que no se puede leer")
+        } catch let e as CedarError { exige(e.mensaje.contains("rota.jpg"), "«\(e.mensaje)»") }
+        let sigue = try Data(contentsOf: destino)
+        exige(sigue == buena, "se perdió la hoja que había")
+        let quedan = try fm.contentsOfDirectory(atPath: dir.path).sorted()
+        exige(quedan == ["grande", "grande.tif", "hoja.pdf", "reveladas", "rota.jpg"], "quedan restos: \(quedan)")
+        // Tampoco si lo que falla es el último paso: la hoja que había, bloqueada en el Finder.
+        try fm.setAttributes([.immutable: true], ofItemAtPath: destino.path)
+        defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: destino.path) }
+        do {
+            try HojaContactos.escribir(titulo: "Otra", datos: "", fotos: fotos, papel: a4, en: destino)
+            exige(false, "se sustituyó una hoja bloqueada")
+        } catch {}
+        let bloqueada = try Data(contentsOf: destino)
+        exige(bloqueada == buena, "se perdió la hoja bloqueada")
+        let trasBloqueo = try fm.contentsOfDirectory(atPath: dir.path).sorted()
+        exige(trasBloqueo == quedan, "el fallo del final deja restos: \(trasBloqueo)")
+        try fm.setAttributes([.immutable: false], ofItemAtPath: destino.path)
+        // Y si sale bien, la sustituye.
+        try HojaContactos.escribir(titulo: "Otra", datos: "", fotos: (1...90).map { .init(imagen: fotos[$0 % 4].imagen, pie: "\($0)") }, papel: a4, en: destino)
+        let nueva = PDFDocument(url: destino)
+        exige(nueva?.pageCount == 2 && nueva?.string?.contains("Otra") == true && nueva?.string?.contains("2 de 2") == true, "la de 90: \(nueva?.pageCount ?? 0) páginas")
+        for vacia in [[HojaContactos.Foto]()] {
+            do { try HojaContactos.escribir(titulo: "Nada", datos: "", fotos: vacia, papel: a4, en: dir.appendingPathComponent("nada.pdf")); exige(false, "una hoja sin fotos") } catch {}
+            exige(!fm.fileExists(atPath: dir.appendingPathComponent("nada.pdf").path), "dejó un PDF vacío")
+        }
+        // Un revelado de 0.1 sólo se exporta entero y en su espacio: su foto sale igual que se ve en la app, a 800 y sin engordar el PDF.
+        var v1 = DocumentoEdicion.neutro
+        v1.exposicion = 0.7
+        let viejos = [grande.path, fixtures.appendingPathComponent("p3_16.tif").path, fixtures.appendingPathComponent("meta_camara.jpg").path]
+        let conLaNueva = try exportarLote(viejos.map { ($0, v1) }, a: dir.appendingPathComponent("v1_no").path, receta: try HojaContactos.receta())
+        exige(conLaNueva.entradas.allSatisfy { if case .fallida = $0.resultado { true } else { false } }, "0.1 ya se exporta a otro tamaño: sobra su receta")
+        let enteras = try exportarLote(viejos.map { ($0, v1) }, a: dir.appendingPathComponent("v1").path, receta: try HojaContactos.recetaAntigua())
+            .entradas.compactMap { e -> InformeExportacion? in if case let .exportada(r) = e.resultado { r } else { nil } }
+        exige(enteras.prefix(2).map(\.width) == [1800, 240] && enteras.count == 3 && enteras.allSatisfy { ($0.metadata ?? []).allSatisfy { $0 == "resolution" } }, "las de 0.1: \(enteras.map { "\($0.width) \($0.metadata ?? [])" })")
+        try HojaContactos.escribir(titulo: "0.1", datos: "", fotos: enteras.map { .init(imagen: URL(fileURLWithPath: $0.path), pie: "1") }, papel: a4, en: destino)
+        if let p = PDFDocument(url: destino)?.page(at: 0)?.pageRef {
+            let dentro = jpegsDePagina(p).compactMap { d in CGImageSourceCreateWithData(d as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) } }
+            exige(dentro.prefix(2).map(\.width) == [800, 240], "en el PDF miden \(dentro.map(\.width))")
+            exige(dentro.first?.colorSpace?.name == CGColorSpace.sRGB, "la reducida va en \(String(describing: dentro.first?.colorSpace?.name))")
+            for (ruta, d) in zip(viejos, dentro) {
+                // Lo que se ve entero, dibujado al tamaño de la hoja.
+                let vista = try SesionMotor(ruta: ruta).revelar(v1, ladoMayor: 0), l = lienzo(d.width, d.height)
+                l.draw(vista, in: CGRect(x: 0, y: 0, width: d.width, height: d.height))
+                let (a, b) = (muestras(d), muestras(l.makeImage()!))
+                var suma = 0
+                for i in a.indices { suma += abs(Int(a[i]) - Int(b[i])) }
+                let media = Double(suma) / Double(a.count)
+                exige(media <= 3, "\((ruta as NSString).lastPathComponent), de 0.1: a \(media) niveles de lo que se ve")
+            }
+        } else { exige(false, "la hoja de las de 0.1 no es un PDF") }
+        // Un nombre larguísimo se corta por el medio y no pisa al de al lado: entre dos pies no hay más que papel.
+        let largo = String(repeating: "vacaciones", count: 9) + "0042.tif"
+        try HojaContactos.escribir(titulo: "Largos", datos: "", fotos: (0..<3).map { _ in .init(imagen: fotos[0].imagen, pie: largo) }, papel: a4, en: destino)
+        guard let p = PDFDocument(url: destino)?.page(at: 0), let pcg = p.pageRef else { exige(false, "la de nombres largos no es un PDF"); return }
+        let l = lienzo(Int(a4.width * k), Int(a4.height * k))
+        l.scaleBy(x: k, y: k)
+        l.drawPDFPage(pcg)
+        let sitios = HojaContactos.casillas([formas[0], formas[0], formas[0]], papel: a4), dibujo = l.makeImage()!
+        for (i, c) in sitios.enumerated() {
+            let s = p.selection(for: c.pie)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            exige(s.hasPrefix("vacaciones") && s.hasSuffix("0042.tif") && s.count < largo.count, "el nombre largo: «\(s)»")
+            guard i > 0 else { continue }
+            let entre = CGRect(x: sitios[i - 1].pie.maxX * k + 2, y: Double(dibujo.height) - c.pie.maxY * k, width: 6 * k - 4, height: 13 * k).integral
+            exige(muestras(dibujo.cropping(to: entre)!).allSatisfy { $0 >= 250 }, "un nombre se sale de su casilla (\(i))")
+        }
+    } catch { exige(false, "la hoja de contactos: \(error)") }
 }

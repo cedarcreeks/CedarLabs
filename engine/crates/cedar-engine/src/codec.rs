@@ -19,6 +19,9 @@ pub enum SourceFormat {
     Tiff,
     Jpeg,
     Png,
+    /// Un RAW de cámara, con su tipo (RAF, DNG…). No lo reconoce ni lo lee este motor: lo trae ya revelado quien lo abre
+    /// (`cedar_develop::raw`, T067).
+    Raw(&'static str),
 }
 
 impl SourceFormat {
@@ -36,6 +39,7 @@ impl SourceFormat {
             SourceFormat::Tiff => "TIFF",
             SourceFormat::Jpeg => "JPEG",
             SourceFormat::Png => "PNG",
+            SourceFormat::Raw(tipo) => tipo,
         }
     }
 }
@@ -47,6 +51,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Image, SourceFormat)> {
         SourceFormat::Tiff => decode_tiff(bytes)?,
         SourceFormat::Jpeg => decode_jpeg(bytes)?,
         SourceFormat::Png => decode_png(bytes)?,
+        SourceFormat::Raw(tipo) => return Err(Error::UnsupportedFormat(format!("RAW ({tipo})"))),
     };
     let color = match icc {
         Tag::Icc(p) if !p.is_empty() => ColorInfo::from_embedded(p, channels)?,
@@ -83,6 +88,36 @@ impl From<Option<Vec<u8>>> for Tag {
 
 type Decoded = (u32, u32, u8, Pixels, Tag, Vec<String>);
 
+/// Lo más que puede medir una imagen: a 6400 ppp, una hoja de 13 × 15 cm. Revelarla pide unos 6 GB de trabajo.
+pub const MAX_PIXELS: u64 = 512_000_000;
+
+/// Lo que ocupa abierta una imagen de `w` × `h` con `muestra` bytes por píxel, si puede ser verdad que sale de un fichero de `bytes`
+/// (T090). Se mira antes de pedir la memoria: quedarse sin ella cierra la app, y no hay error que atrapar.
+///
+/// Lo que más comprime de lo que se lee aquí es Deflate, 1.032 veces; LZW y un JPEG liso rondan lo mismo. Con 4.096 no se rechaza
+/// ninguno de verdad, y por debajo de 64 MB no se mira.
+fn cabida(que: &str, w: u32, h: u32, muestra: usize, bytes: usize) -> Result<usize> {
+    let pixeles = w as u64 * h as u64;
+    let abierta = pixeles.saturating_mul(muestra as u64);
+    if abierta > (bytes as u64).saturating_mul(4096).max(64 << 20) {
+        return Err(Error::Decode(format!(
+            "{que}: dice que mide {w} × {h} píxeles y el fichero sólo ocupa {bytes} bytes: está dañado"
+        )));
+    }
+    if pixeles > MAX_PIXELS {
+        return Err(Error::UnsupportedFormat(format!(
+            "{que} de {w} × {h} píxeles: se abren hasta {} millones",
+            MAX_PIXELS / 1_000_000
+        )));
+    }
+    Ok(abierta as usize)
+}
+
+/// Un fichero que se acaba antes de tiempo, dicho así y no con las palabras de la librería.
+fn cortado(que: &str) -> Error {
+    Error::Decode(format!("{que}: el fichero está cortado, le falta el final"))
+}
+
 /// Quita el alfa (o lo que sobre) de un búfer entrelazado.
 fn keep_channels<T: Copy>(v: Vec<T>, from: usize, to: usize) -> Vec<T> {
     if from == to {
@@ -93,12 +128,16 @@ fn keep_channels<T: Copy>(v: Vec<T>, from: usize, to: usize) -> Vec<T> {
 
 fn decode_tiff(bytes: &[u8]) -> Result<Decoded> {
     use tiff::ColorType;
-    use tiff::decoder::{Decoder, DecodingResult};
+    use tiff::decoder::{Decoder, DecodingResult, Limits};
     use tiff::tags::Tag;
-    let err = |e: tiff::TiffError| Error::Decode(format!("TIFF: {e}"));
+    let err = |e: tiff::TiffError| match e {
+        tiff::TiffError::IoError(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => cortado("TIFF"),
+        e => Error::Decode(format!("TIFF: {e}")),
+    };
     let mut d = Decoder::new(Cursor::new(bytes)).map_err(err)?;
     let (w, h) = d.dimensions().map_err(err)?;
     let ct = d.colortype().map_err(err)?;
+    let bits = ct.bit_depth() as usize;
     let (from, to) = match ct {
         ColorType::Gray(8 | 16) => (1, 1),
         ColorType::GrayA(8 | 16) => (2, 1),
@@ -106,6 +145,14 @@ fn decode_tiff(bytes: &[u8]) -> Result<Decoded> {
         ColorType::RGBA(8 | 16) => (4, 3),
         otro => return Err(Error::UnsupportedFormat(format!("TIFF {otro:?}: sólo gris o RGB de 8 o 16 bits"))),
     };
+    // La librería se planta en 256 MB, y un fotograma de 35 mm a 6400 ppp en 48 bits son 329: el tope es lo que mide esta imagen. El de
+    // las etiquetas, lo que ocupa el fichero. Sólo se suben: con el de la imagen mira también las etiquetas, y en una pequeña el
+    // perfil no cabía.
+    let mut tope = Limits::default();
+    tope.decoding_buffer_size = tope.decoding_buffer_size.max(cabida("TIFF", w, h, from * bits / 8, bytes.len())?);
+    tope.intermediate_buffer_size = tope.intermediate_buffer_size.max(tope.decoding_buffer_size);
+    tope.ifd_value_size = tope.ifd_value_size.max(bytes.len());
+    let mut d = d.with_limits(tope);
     let mut notes = Vec::new();
     if from != to {
         notes.push("El canal alfa del TIFF se descarta.".into());
@@ -115,7 +162,16 @@ fn decode_tiff(bytes: &[u8]) -> Result<Decoded> {
     {
         notes.push(format!("El TIFF declara orientación {v}: el revelado empieza con ese giro."));
     }
-    let icc = d.get_tag_u8_vec(Tag::IccProfile).ok();
+    let icc = match d.find_tag(Tag::IccProfile).and_then(|v| v.map(tiff::decoder::ifd::Value::into_u8_vec).transpose())
+    {
+        Ok(p) => p,
+        Err(e) => {
+            notes.push(format!(
+                "El TIFF lleva un perfil de color que no se puede leer ({e}): los colores pueden no ser los suyos."
+            ));
+            None
+        }
+    };
     let pixels = match d.read_image().map_err(err)? {
         DecodingResult::U8(v) => Pixels::U8(keep_channels(v, from, to)),
         DecodingResult::U16(v) => Pixels::U16(keep_channels(v, from, to)),
@@ -129,8 +185,13 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Decoded> {
     use zune_core::colorspace::ColorSpace;
     use zune_core::options::DecoderOptions;
     use zune_jpeg::JpegDecoder;
-    let err = |e: zune_jpeg::errors::DecodeErrors| Error::Decode(format!("JPEG: {e:?}"));
-    let mut probe = JpegDecoder::new(ZCursor::new(bytes));
+    // Sin decir más, la librería no pasa de 16.384 píxeles por lado; un JPEG llega a 65.535.
+    let grande = DecoderOptions::default().set_max_width(u16::MAX as usize).set_max_height(u16::MAX as usize);
+    let entero = jpeg_entero(bytes);
+    let err = |e: zune_jpeg::errors::DecodeErrors| {
+        if entero { Error::Decode(format!("JPEG: {e:?}")) } else { cortado("JPEG") }
+    };
+    let mut probe = JpegDecoder::new_with_options(ZCursor::new(bytes), grande);
     probe.decode_headers().map_err(err)?;
     let info = probe.info().ok_or_else(|| Error::Decode("JPEG sin cabecera".into()))?;
     let (out, ch) = match info.components {
@@ -141,10 +202,14 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Decoded> {
             return Err(Error::UnsupportedFormat(format!("JPEG de {n} componentes (CMYK/YCCK)")));
         }
     };
-    let opts = DecoderOptions::default().jpeg_set_out_colorspace(out);
+    cabida("JPEG", info.width as u32, info.height as u32, ch as usize, bytes.len())?;
+    let opts = grande.jpeg_set_out_colorspace(out);
     let mut d = JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
     let pixels = d.decode().map_err(err)?;
     let mut notes = Vec::new();
+    if !entero {
+        notes.push("El JPEG está cortado: se enseña lo que hay, y lo que falta sale liso.".into());
+    }
     let tag = match d.icc_profile() {
         Some(p) => Tag::Icc(p),
         None => match d.exif().and_then(|e| exif_color_space(e)) {
@@ -161,6 +226,26 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Decoded> {
         },
     };
     Ok((info.width as u32, info.height as u32, ch, Pixels::U8(pixels), tag, notes))
+}
+
+/// Si un JPEG llega a su marca de final. Detrás puede haber más cosas (las ponen algunas cámaras y móviles), y dentro del EXIF hay otro
+/// JPEG con la suya: por eso se va de marca en marca y no se busca en los últimos bytes. La librería, si falta, no dice nada.
+fn jpeg_entero(v: &[u8]) -> bool {
+    let mut i = 2;
+    while let Some(&[a, b]) = v.get(i..i + 2) {
+        match (a, b) {
+            (0xFF, 0xD9) => return true,
+            // Datos comprimidos (con sus 0xFF escapados y sus reinicios), o relleno.
+            (0xFF, 0x00 | 0x01 | 0xD0..=0xD8) => i += 2,
+            (0xFF, 0xFF) => i += 1,
+            (0xFF, _) => match v.get(i + 2..i + 4) {
+                Some(n) => i += 2 + u16::from_be_bytes([n[0], n[1]]).max(2) as usize,
+                None => return false,
+            },
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// `ColorSpace` (0xA001) del IFD EXIF, a partir de los datos EXIF desde la cabecera TIFF. `None` si no está o los datos
@@ -192,10 +277,18 @@ fn exif_color_space(e: &[u8]) -> Option<u16> {
 
 fn decode_png(bytes: &[u8]) -> Result<Decoded> {
     use png::{BitDepth, ColorType, Transformations};
-    let err = |e: png::DecodingError| Error::Decode(format!("PNG: {e}"));
+    let err = |e: png::DecodingError| match e {
+        png::DecodingError::IoError(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => cortado("PNG"),
+        e => Error::Decode(format!("PNG: {e}")),
+    };
     let mut dec = png::Decoder::new(Cursor::new(bytes));
     // Paleta → RGB y gris de 1–4 bits → 8; los 16 bits se conservan.
     dec.set_transformations(Transformations::EXPAND);
+    // El tamaño, de la cabecera y antes de nada: así el error dice cuánto dice medir. Una paleta sale en RGB.
+    let c = dec.read_header_info().map_err(err)?;
+    let muestras = if c.color_type == ColorType::Indexed { 3 } else { c.color_type.samples() };
+    let muestra = muestras * if c.bit_depth == BitDepth::Sixteen { 2 } else { 1 };
+    cabida("PNG", c.width, c.height, muestra, bytes.len())?;
     let mut r = dec.read_info().map_err(err)?;
     let mut notes = Vec::new();
     let icc = match (r.info().icc_profile.as_ref(), r.info().srgb) {

@@ -5,24 +5,27 @@ members = ["crates/*"]
 # La versión de CedarLabs, en un solo sitio: la de todos los crates, la que apunta cada documento y la del .app
 # (`empaquetar.sh` la escribe «0.2 beta 3»).
 [workspace.package]
-version = "0.2.0-beta.3"
+version = "0.2.0-beta.4"
 
 # El crate de la GPU de Lightcraft, de su copia parcheada (`vendor/lightcraft-gpu`, ORIGEN.md): el modelo de ruido calculado
 # antes de un arrastre y los núcleos de la reducción de ruido de color conjunta, con los mismos bits que los suyos (T038,
-# DT057/DT059). Y el de la conversión del negativo, de la suya (`vendor/lightcraft-film`): la base, el negro y el blanco
-# medidos son la muestra exacta de su rango, no el borde inferior de su caja en un histograma (B1, DT061). Todo lo demás de
-# Lightcraft sigue viniendo de su repositorio en la misma rev.
+# DT057/DT059). Y el del revelado por la CPU, de la suya (`vendor/lightcraft-pipeline`): un rango de color mide la foto sin el
+# grano (T072, DT101). En las dos, las fotos ya reveladas salen como antes de su 0.24 (T073, DT128). Todo lo demás de Lightcraft
+# sigue viniendo de su repositorio en la misma rev.
 [patch."https://github.com/storytold/lightcraft"]
 lightcraft-gpu = { path = "vendor/lightcraft-gpu" }
-lightcraft-film = { path = "vendor/lightcraft-film" }
+lightcraft-pipeline = { path = "vendor/lightcraft-pipeline" }
 
 [profile.release]
 # Los pánicos se atrapan en la frontera FFI (catch_unwind): hace falta desenrollar, no abortar.
 panic = "unwind"
 
+[profile.dev]
+# El código de CedarLabs, con el primer nivel de optimización: los tests de `cedar-develop` bajan de 59 a 26 s, recompilar
+# tras tocar el motor tarda lo mismo (7 s) y siguen las comprobaciones de desbordamiento (medido el 23-dic).
+opt-level = 1
+
 [profile.dev.package."*"]
 # Las dependencias (Lightcraft y las demás) optimizadas también en desarrollo y en los tests: sin optimizar, revelar una vista
-# en los tests era lo que más tardaba (17-dic: `tests/inspector.rs`, 20,6 s de 39,5). El código de CedarLabs sigue sin
-# optimizar, con sus comprobaciones de desbordamiento, y compila igual de rápido; esto sólo cuesta recompilar las
-# dependencias una vez.
+# en los tests era lo que más tardaba (17-dic: `tests/inspector.rs`, 20,6 s de 39,5). Sólo cuesta recompilarlas una vez.
 opt-level = 3

@@ -69,7 +69,7 @@ pub fn srgb_decodificar(v: f64) -> f64 {
     if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
 
-fn srgb_codificar(v: f64) -> f64 {
+pub fn srgb_codificar(v: f64) -> f64 {
     if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
 }
 

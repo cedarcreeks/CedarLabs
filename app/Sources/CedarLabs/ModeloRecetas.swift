@@ -1,17 +1,21 @@
 import CedarKit
 import Foundation
 
-/// Lo que edita la hoja «Recetas de revelado…»: la receta elegida, el nombre del campo y el error, dentro de la hoja.
+/// Lo que edita la hoja «Recetas de revelado…»: la receta elegida, lo que hay en sus campos y el error, dentro de la hoja.
 struct BorradorRecetas: Equatable {
     var elegida: Int64?
     var nombre = ""
+    var carpeta = ""
     var error: String?
+    /// Cómo era antes de ponerla al día (T026): se puede volver mientras siga elegida.
+    var anterior: DocumentoRevelado?
+    var dicho: String?
 }
 
 /// Las recetas de revelado propias (I13.4, X7, DT041): los grupos elegidos de la foto activa (los de D3), guardados en la
 /// biblioteca; aplicar una es pegar esos grupos desde el revelado guardado, igual que pegar desde la foto de la que salió.
 extension Modelo {
-    var puedeGuardarReceta: Bool { revelado != nil }
+    var puedeGuardarReceta: Bool { hayFoto && esRevelado }
 
     /// Abre la hoja de grupos de D3 en modo «Guardar como receta», con los grupos que estén marcados y sin nombre.
     func pedirGuardarReceta() {
@@ -24,13 +28,13 @@ extension Modelo {
 
     /// Guarda el revelado de la foto activa con los grupos marcados. Un error (nombre repetido o vacío) se queda en la hoja.
     func guardarRecetaRevelado() {
-        guard case let .proceso2(r) = documento, let b = biblioteca else { return }
+        guard hayFoto, case let .proceso2(r) = documento, let b = biblioteca else { return }
         let grupos = Modelo.grupos.map(\.id).filter(gruposElegidos.contains)
         do {
             _ = try b.crearRecetaRevelado(nombreReceta.trimmingCharacters(in: .whitespaces), documento: r, grupos: grupos)
             recargarRecetasRevelado()
             cerrarHojaGrupos()
-        } catch { errorReceta = "\(error)" }
+        } catch { errorReceta = frase(error) }
     }
 
     func recargarRecetasRevelado() {
@@ -45,7 +49,7 @@ extension Modelo {
 
     /// Lo que queda en una foto al aplicarle la receta: sus grupos pegados desde el revelado guardado (el `pegando` de D3);
     /// una receta sin grupos (de 0.1) es el documento entero, sólo entre documentos del mismo proceso.
-    private func conReceta(_ destino: Documento, _ receta: Documento, _ grupos: [String]?) throws -> (Documento, Bool) {
+    func conLoDe(_ receta: Documento, _ grupos: [String]?, _ destino: Documento) throws -> (Documento, Bool) {
         switch (destino, receta, grupos) {
         case let (.proceso2(d), .proceso2(o), g?):
             let r = try d.pegando(o, grupos: g)
@@ -53,7 +57,7 @@ extension Modelo {
         case (.proceso1, .proceso1, nil), (.proceso2, .proceso2, nil):
             return (receta, false)
         default:
-            throw CedarError(codigo: 5, mensaje: "la receta es de \(receta.etiqueta) y la foto está en \(destino.etiqueta)")
+            throw CedarError(codigo: 5, mensaje: "es de \(receta.etiqueta) y la foto está en \(destino.etiqueta)")
         }
     }
 
@@ -72,7 +76,7 @@ extension Modelo {
         guard destinos.count > 1 else {
             do {
                 let antes = revelado
-                let (d, sinConv) = try conReceta(documento, origen, receta.grupos)
+                let (d, sinConv) = try conLoDe(origen, receta.grupos, documento)
                 confirmar(d, desde: documento, nombre: nombre)
                 // Con una foto, la cantidad se ofrece como la de un preset (X9, DT043); una receta de 0.1 no la tiene, y si la
                 // biblioteca no aceptó el cambio (`confirmar` volvió al anterior), no hay cantidad que ofrecer.
@@ -83,26 +87,31 @@ extension Modelo {
                     ofrecerCantidad(nil)
                 }
                 if sinConv {
-                    aviso = "La conversión del negativo de la receta no se pegó: sólo se pega entre fotos del mismo material. Lo demás, sí."
+                    aviso = "\(GrupoAjustes.delNegativo(receta.grupos ?? [])) de la receta no se pegó: sólo se pega entre fotos del mismo material. Lo demás, sí."
                 }
             } catch { aviso = "No se aplicó «\(receta.nombre)»: \(error)" }
             return
         }
-        var informe = InformeSincronizacion(), cambios: [CambioSincronizado] = []
+        pegarEnVarias(origen, receta.grupos, en: destinos, nombre: nombre, verbo: "aplicó")
+    }
+
+    /// Lo de `origen` (sus `grupos`, o entero si es de 0.1) en cada foto, en un paso de deshacer que no se pierde al cambiar de foto.
+    /// Una receta, o lo de la foto anterior (T085).
+    func pegarEnVarias(_ origen: Documento, _ grupos: [String]?, en destinos: [Foto], nombre: String, verbo: String) {
+        guard let b = biblioteca else { return }
+        acabarPulsacion()
+        var informe = InformeSincronizacion(delNegativo: GrupoAjustes.delNegativo(grupos ?? [])), cambios: [CambioSincronizado] = []
         for f in destinos {
             do {
                 let antes = try documentoDe(f.id)
-                if case .proceso1 = antes, receta.grupos != nil {
+                if case .proceso1 = antes, grupos != nil {
                     informe.de01.append(f.nombre)
                     continue
                 }
-                let (despues, sinConv) = try conReceta(antes, origen, receta.grupos)
+                let (despues, sinConv) = try conLoDe(origen, grupos, antes)
                 if sinConv { informe.sinConversion.append(f.nombre) }
                 guard despues != antes else { continue }
-                try b.guardar(despues, foto: f.id)
-                let version = try b.versiones(foto: f.id).first(where: \.current)?.id
-                cambios.append(CambioSincronizado(foto: f.id, version: version, antes: antes, despues: despues))
-                informe.cambiadas.append(f.id)
+                cambios.append(try guardarEnVarias(f, antes, despues, &informe, en: b, paso: nombre))
             } catch { informe.fallos.append("\(f.nombre): \(error)") }
         }
         if let s = seleccion, informe.cambiadas.contains(s) { releerDocumento() }
@@ -110,7 +119,7 @@ extension Modelo {
         rehacerMiniaturas(cambios.map(\.foto))
         if !cambios.isEmpty { registrarSincronizacion(cambios, haciaAtras: true, nombre: nombre) }
         ultimaSincronizacion = informe
-        avisarSincronizacion(informe, "aplicó", nombre)
+        avisarSincronizacion(informe, verbo, nombre)
     }
 
     // MARK: Favoritas (I13.4, X9, DT043): salen primero; marcarlas no cambia ninguna foto ni deja un paso de deshacer.
@@ -133,7 +142,7 @@ extension Modelo {
         }
     }
 
-    // MARK: La hoja «Recetas de revelado…»: renombrar y borrar
+    // MARK: La hoja «Recetas de revelado…»: nombre, carpeta, ponerla al día y borrar
 
     func abrirHojaRecetas() {
         recargarRecetasRevelado()
@@ -143,22 +152,59 @@ extension Modelo {
 
     func elegirRecetaRevelado(_ id: Int64?) {
         guard var h = hojaRecetas else { return }
-        h.elegida = id
-        h.nombre = recetasRevelado.first { $0.id == id }?.nombre ?? ""
-        h.error = nil
+        let r = recetasRevelado.first { $0.id == id }
+        h = BorradorRecetas(elegida: id, nombre: r?.nombre ?? "", carpeta: r?.carpeta ?? "")
         hojaRecetas = h
     }
 
-    func renombrarRecetaRevelado() {
+    /// Las carpetas que ya hay, para elegir una sin escribirla.
+    var carpetasDeRecetas: [String] { RecetaRevelado.porCarpetas(recetasRevelado).compactMap(\.carpeta) }
+
+    /// La elegida, si se puede poner al día con la foto abierta. Una de 0.1 no dice qué grupos lleva.
+    var recetaQueSePoneAlDia: RecetaRevelado? {
+        guard hayFoto, esRevelado, let r = recetasRevelado.first(where: { $0.id == hojaRecetas?.elegida }), r.grupos != nil else { return nil }
+        return r
+    }
+
+    /// Guarda en la receta elegida lo que lleva ahora la foto en sus mismos grupos (T026, DT143). Las fotos no cambian. Con una de
+    /// otro material, la conversión del negativo se queda como estaba, igual que al pegar.
+    func ponerAlDiaReceta() {
+        guard var h = hojaRecetas, let b = biblioteca, let r = recetaQueSePoneAlDia, let g = r.grupos else { return }
+        do {
+            let vieja = try b.documentoDeReceta(r.id)
+            let (nueva, sinConv) = try conLoDe(documento, g, vieja)
+            let foto = fotos.first { $0.id == seleccion }?.nombre ?? "la foto"
+            (h.error, h.dicho) = (nil, nueva == vieja ? "Ya era igual que «\(foto)»." : "Puesta al día con «\(foto)».")
+            if nueva != vieja, case let .proceso2(n) = nueva, case let .proceso2(v) = vieja {
+                _ = try b.cambiarRecetaRevelado(r.id, documento: n)
+                h.anterior = h.anterior ?? v
+            }
+            if sinConv { h.dicho? += " \(GrupoAjustes.delNegativo(g)) se queda como estaba: la foto es de otro material." }
+        } catch { h.error = frase(error) }
+        hojaRecetas = h
+    }
+
+    func volverALaRecetaDeAntes() {
+        guard var h = hojaRecetas, let b = biblioteca, let id = h.elegida, let a = h.anterior else { return }
+        do {
+            _ = try b.cambiarRecetaRevelado(id, documento: a)
+            (h.anterior, h.dicho, h.error) = (nil, "Vuelve a ser como era.", nil)
+        } catch { h.error = frase(error) }
+        hojaRecetas = h
+    }
+
+    /// Guarda el nombre y la carpeta. Con un nombre que no vale, tampoco se mueve.
+    func guardarHojaReceta() {
         guard var h = hojaRecetas, let b = biblioteca, let id = h.elegida else { return }
         do {
             _ = try b.renombrarRecetaRevelado(id, a: h.nombre.trimmingCharacters(in: .whitespaces))
+            _ = try b.moverRecetaRevelado(id, a: h.carpeta)
             recargarRecetasRevelado()
-            h.error = nil
-            hojaRecetas = h
             elegirRecetaRevelado(id)
+            hojaRecetas?.anterior = h.anterior
+            hojaRecetas?.dicho = h.dicho
         } catch {
-            h.error = "\(error)"
+            h.error = frase(error)
             hojaRecetas = h
         }
     }
@@ -171,7 +217,7 @@ extension Modelo {
             recargarRecetasRevelado()
             elegirRecetaRevelado(recetasRevelado.first?.id)
         } catch {
-            h.error = "\(error)"
+            h.error = frase(error)
             hojaRecetas = h
         }
     }

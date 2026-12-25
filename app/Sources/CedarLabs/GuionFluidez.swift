@@ -113,6 +113,7 @@ extension Guion {
         var pasosMuestreo: [[String: Any]] = []
         muestreo?.empezar()
         var cuerposPorPaso: [Int] = [], inspectorPorPaso: [Int] = []
+        var menusPorPaso: [Int] = [], contenidoPorPaso: [Int] = [], seccionesPorPaso: [Int] = []
         var filas: [[String: Any]] = []
         var fuera: [String] = []
         var todas: [Double] = []
@@ -136,12 +137,17 @@ extension Guion {
                 var pequenos = 0
                 for i in 1...10 {
                     let cuerpos0 = MedidaVistas.cuerposDeslizador, inspector0 = MedidaVistas.cuerposInspector
+                    let menus0 = MedidaVistas.menus, contenido0 = MedidaVistas.contenidoInspector
+                    let secciones0 = MedidaVistas.secciones
                     let antes = m.editada
                     m.previsualizar(c, enseñado: c.defecto + (hasta - c.defecto) * 0.5 * Double(i) / 10)
                     guard await esperar(tope: 3, { m.editada !== antes }) != nil, let l = m.ultimaLatencia else { break }
                     lat.append(l)
                     cuerposPorPaso.append(MedidaVistas.cuerposDeslizador - cuerpos0)
                     inspectorPorPaso.append(MedidaVistas.cuerposInspector - inspector0)
+                    menusPorPaso.append(MedidaVistas.menus - menus0)
+                    contenidoPorPaso.append(MedidaVistas.contenidoInspector - contenido0)
+                    seccionesPorPaso.append(MedidaVistas.secciones - secciones0)
                     if let e = m.ultimoMotor { mot.append(e) }
                     if let t = m.ultimasEtapas {
                         let f = { (x: Double) in String(format: "%.1f", x) }
@@ -223,6 +229,11 @@ extension Guion {
         exige(fueraDeRegla.isEmpty, "A8: borradores fuera de la regla de Lightcraft (T038, \(geometria)): \(fueraDeRegla.prefix(5))")
         exige(latido.maximo < 0.1, "A8: el hilo principal se paró \(Int(latido.maximo * 1000)) ms")
         exige(fuera.isEmpty, "A8: \(fuera.count) de \(filas.count) deslizadores pasan de 33 ms: \(fuera.prefix(5).joined(separator: ", "))")
+        // Mover un deslizador no cambia ni los menús ni qué hay en el inspector: rehacerlos en cada paso costaba 2,6 de los 16,7 ms
+        // (24-dic). Se cuenta, y no se cronometra, para que no dependa de cómo vaya el Mac.
+        for (que, v) in [("los menús", menusPorPaso), ("el contenido del inspector", contenidoPorPaso), ("las secciones", seccionesPorPaso)] {
+            exige(v.count { $0 > 0 } * 20 <= v.count, "A8: mover un deslizador rehace \(que) en \(v.count { $0 > 0 }) de \(v.count) pasos")
+        }
         todas.sort()
         let peor = filas.compactMap { $0["p95_ms"] as? Double }.max() ?? -1
         paso("fluidez_a8", [
@@ -239,6 +250,7 @@ extension Guion {
                 guard !v.isEmpty else { return [:] }
                 return ["p50": v[v.count / 2], "max": v.last!, "min": v.first!]
             }(),
+            "pasos_que_rehacen": ["menus": menusPorPaso.count { $0 > 0 }, "inspector": contenidoPorPaso.count { $0 > 0 }, "secciones": seccionesPorPaso.count { $0 > 0 }],
             "hilo_principal_ocupado_pct": ocupado, "pasos_motor_lento": lentosMotor,
             "peores_esperas": esperas.sorted { $0.ms > $1.ms }.prefix(3).map { "\(String(format: "%.1f", $0.ms)) ms · \($0.quien)" },
             "cuerpos_inspector_por_paso": { () -> [String: Int] in
@@ -257,6 +269,14 @@ extension Guion {
     static var cuerposDeslizador = 0
     /// El cuerpo del inspector entero.
     static var cuerposInspector = 0
+    /// Lo que hay dentro de su formulario, que SwiftUI evalúa aparte, y los menús de la barra.
+    static var contenidoInspector = 0
+    static var menus = 0
+    /// El cuerpo de una sección del revelado.
+    static var secciones = 0
+    /// Dónde queda cada miniatura de Studio en la ventana, cuando el guion lo pide (T088).
+    static var apunta = false
+    static var sitios: [Foto.ID: CGRect] = [:]
 }
 
 /// T036: los tramos en que el hilo principal trabaja (de despertar a volver a dormir), con dos observadores del bucle: el

@@ -10,27 +10,33 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
-use cedar_engine::codec::ExportFormat;
+use cedar_engine::codec::{ExportFormat, SourceFormat};
 use cedar_engine::histogram::{ClipCounts, Histogram, lstar};
 use cedar_engine::image::{Image, Pixels};
 use cedar_engine::pipeline::{self, Encoded, ExportReport, ImageInfo, RenderRequest, StatsSnapshot};
 use cedar_engine::tone::{RenderBuffer, RenderData};
 use cedar_engine::{Error, Result};
-use lightcraft_pipeline::{DeepSamples, OutputDepth, OutputSpace, SourceInfo, StageCache, render_cached};
+use lightcraft_pipeline::geometry::Frame;
+use lightcraft_pipeline::{DeepSamples, OutputDepth, OutputSpace, PixelWindow, SourceInfo, StageCache, render_cached};
 use lightcraft_raster::Rgb32f;
+use lightcraft_raster::scope::{LabHistogram, ScopeSpace, Vectorscope, Waveform};
 use rayon::prelude::*;
 use serde::Serialize;
 
+use crate::datos::Datos;
 use crate::documento::{DEFAULT_BORDER, Develop, Document, Material, SLIDE_MAX_BLACK, SlideMeasure, StandardSpace};
+use crate::fotograma::{self, Motivo};
+use crate::gris::neutral_to_gray;
+use crate::leer::{self, Densidad, Punto};
 use crate::metadatos::Metadatos;
 use crate::receta::ExportSettings;
 use crate::retoque::{self, Mota};
 use crate::salida::{ExportOptions, MetadataPolicy, Resize, SharpenFor, output_sharpen_u8, output_sharpen_u16};
 use crate::tecnico::{self, Juicio, Lectura};
-use crate::{encuadre, entrada, geometria, perfiles};
+use crate::{automatico, color_punto, curva, encuadre, entrada, geometria, perfiles, raw};
 
 /// El espacio de la vista del proceso 2.
 pub const VIEW_SPACE: OutputSpace = OutputSpace::DisplayP3;
@@ -73,15 +79,30 @@ pub mod capture {
 /// La marca de recorte de 0.2 sobre la vista (I13.2, D2), con los colores de la de 0.1: magenta lo que no está en el
 /// original, rojo las luces y azul las sombras que recorta el revelado. Lo que no está marcado se queda como estaba.
 fn pintar_marca(v: &mut [u8], codes: &[u8]) {
-    for (p, &c) in v.as_chunks_mut::<4>().0.iter_mut().zip(codes) {
+    v.as_chunks_mut::<4>().0.par_iter_mut().zip(codes).for_each(|(p, &c)| {
         let color = match c {
             capture::SOURCE_HIGH | capture::SOURCE_LOW => [255, 0, 255],
             capture::RENDER_HIGH => [255, 0, 0],
             capture::RENDER_LOW => [0, 0, 255],
-            _ => continue,
+            _ => return,
         };
         p[..3].copy_from_slice(&color);
-    }
+    });
+}
+
+/// Un píxel de la vista fuera de la foto, en lo guardado de la marca: ahí no se marca ni lo del revelado.
+const FUERA_DE_LA_FOTO: u8 = u8::MAX;
+
+/// Los tamaños de vista cuya marca del original se guarda: el de arrastrar y el de soltar (T035).
+const MARCAS_GUARDADAS: usize = 2;
+
+/// Lo del original en cada píxel de una vista (T035): `capture::OK`, `SOURCE_HIGH`, `SOURCE_LOW` o `FUERA_DE_LA_FOTO`. No
+/// depende del revelado: sólo de la geometría (`None`, la neutra) y del tamaño, que son su clave.
+struct MarcaDelOriginal {
+    geometria: Option<Frame>,
+    ancho: usize,
+    alto: usize,
+    codes: Arc<Vec<u8>>,
 }
 
 /// El mapa de lo no capturado, al tamaño de un render: un código de `capture` por píxel y cuántos hay de cada uno.
@@ -119,6 +140,9 @@ impl<'a> From<Rendered<'a>> for SharedView<'a> {
     }
 }
 
+/// De qué depende la base que se ve en el borde de un escaneo.
+type ClaveBase = (Option<StandardSpace>, Material, lightcraft_geom::Orientation, lightcraft_develop::Crop);
+
 /// El histograma de una vista reciente: contado, o los píxeles de los que saldrá si se pide (T043).
 #[derive(Clone)]
 enum HistogramaVista {
@@ -142,6 +166,9 @@ pub struct Stats {
     pub last_view_ms: Option<TiemposVista>,
     /// Vistas recientes cuyo histograma no se ha pedido: la sesión guarda sus píxeles (T043).
     pub pending_histograms: usize,
+    /// Veces que se ha contado el original para la marca de recorte, y lo que ocupa lo guardado (T035).
+    pub source_marks: u64,
+    pub source_marks_bytes: usize,
 }
 
 /// Las etapas de una vista del proceso 2, en milisegundos (T036).
@@ -165,6 +192,8 @@ type FuenteDiapositiva = (Option<StandardSpace>, SlideMeasure, Arc<Rgb32f>);
 pub struct Session {
     engine: pipeline::Session,
     working: OnceLock<Arc<Rgb32f>>,
+    /// Si el original es un RAW de cámara (T067).
+    raw: bool,
     /// La imagen de trabajo leída con un perfil asignado, para el espacio con que se hizo (I12).
     assigned: Mutex<Option<(StandardSpace, Arc<Rgb32f>)>>,
     /// La búsqueda de motas del escaneo, para el perfil con que se hizo: mover la sensibilidad no la repite (0.5, DT085).
@@ -174,11 +203,17 @@ pub struct Session {
     /// Píxeles recortados del original por canal (alto, bajo), para el histograma del proceso 2.
     source_clip: OnceLock<Vec<(u64, u64)>>,
     cache: StageCache,
+    /// Las etapas de la última ventana revelada para leer un punto (T086).
+    cache_punto: StageCache,
     /// Los histogramas de las últimas vistas del proceso 2 con su documento, la más reciente al final: la app lo pide justo
     /// después de cada render, y así no hace falta otro (medido: 45 ms aparte frente a ~2 ms sobre el búfer de la vista).
     /// Varias, no sólo la última: si mientras tanto llegó la vista del paso siguiente, el de la anterior se revelaba otra vez
     /// por la CPU y frenaba a la siguiente por la GPU (I13.6, T036: pasos de 70–80 ms en el guion).
     last_histogram: Mutex<std::collections::VecDeque<(Develop, HistogramaVista)>>,
+    /// Las vistas de 8 bits sin marcas que alguien enseña, la más reciente al final (T086).
+    vistas: Mutex<Vec<(Develop, Weak<RenderBuffer>)>>,
+    /// La base de la película de la última pregunta, con lo que la decide (T086).
+    base: Mutex<Option<(ClaveBase, Option<[f64; 3]>)>>,
     working_count: AtomicU64,
     renders: AtomicU64,
     /// Si la vista de 8 bits se pide a la GPU de Lightcraft (I13.6, F2, DT051); apagado por defecto.
@@ -189,6 +224,9 @@ pub struct Session {
     last_view_ms: Mutex<Option<TiemposVista>>,
     /// Revelado y conversión del último `render_v2_en` de una vista, que `render` completa.
     etapas_render: Mutex<(f64, f64)>,
+    /// Lo del original de la marca de recorte, la más reciente al final (T035).
+    marcas: Mutex<Vec<MarcaDelOriginal>>,
+    marcas_contadas: AtomicU64,
     /// Los metadatos del original, para la exportación (I12).
     metadatos: Metadatos,
 }
@@ -205,12 +243,16 @@ impl Session {
             metadatos,
             engine,
             working: OnceLock::new(),
+            raw: false,
             assigned: Mutex::new(None),
             motas: Mutex::new(None),
             slide_source: Mutex::new(None),
             source_clip: OnceLock::new(),
             cache: StageCache::default(),
+            cache_punto: StageCache::default(),
             last_histogram: Mutex::new(std::collections::VecDeque::new()),
+            vistas: Mutex::new(Vec::new()),
+            base: Mutex::new(None),
             working_count: AtomicU64::new(0),
             renders: AtomicU64::new(0),
             gpu: AtomicBool::new(false),
@@ -218,21 +260,58 @@ impl Session {
             gpu_fallback: Mutex::new(None),
             last_view_ms: Mutex::new(None),
             etapas_render: Mutex::new((0.0, 0.0)),
+            marcas: Mutex::new(Vec::new()),
+            marcas_contadas: AtomicU64::new(0),
         }
     }
 
     /// Abre un fichero: lo lee una vez, para la imagen y para sus metadatos.
     pub fn open(path: &Path) -> Result<Self> {
         let bytes = pipeline::read_original(path)?;
-        let engine = pipeline::Session::from_bytes(&bytes)?.at(path);
-        let m = Metadatos::leer(&bytes, engine.resolution());
-        Ok(Self::with_metadata(engine, m))
+        let mut s = Self::from_bytes(&bytes)?;
+        s.engine = s.engine.at(path);
+        Ok(s)
     }
 
+    /// Un RAW de cámara se reconoce antes que nada: un DNG empieza como un TIFF, y leído como tal se abría su miniatura
+    /// como si fuera la foto (T067).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if raw::formato(bytes).is_some() {
+            return Self::de_un_raw(bytes);
+        }
         let engine = pipeline::Session::from_bytes(bytes)?;
         let m = Metadatos::leer(bytes, engine.resolution());
         Ok(Self::with_metadata(engine, m))
+    }
+
+    fn de_un_raw(bytes: &[u8]) -> Result<Self> {
+        let r = raw::revelar(bytes)?;
+        let engine = pipeline::Session::from_decoded(r.copia, SourceFormat::Raw(r.formato), bytes, None);
+        let mut s = Self::with_metadata(engine, Metadatos::leer(bytes, None));
+        s.working = OnceLock::from(Arc::new(r.trabajo));
+        s.raw = true;
+        Ok(s)
+    }
+
+    /// Si el original es un RAW de cámara (T067).
+    pub fn is_raw(&self) -> bool {
+        self.raw
+    }
+
+    /// Cómo mira Lightcraft el original con un documento.
+    fn fuente(&self, d: &Develop) -> SourceInfo {
+        if self.raw { raw::fuente(d.interpretation.material) } else { SourceInfo::default() }
+    }
+
+    /// Lo que se comprueba de un documento antes de usarlo en esta sesión: que se sostiene y que casa con el original.
+    fn comprobar(&self, d: &Develop) -> Result<()> {
+        d.validate()?;
+        if self.is_raw() && d.interpretation.assign.is_some() {
+            return Err(Error::InvalidEdit(
+                "un RAW no lleva perfil que cambiar: su color sale de los números del sensor".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn engine(&self) -> &pipeline::Session {
@@ -265,6 +344,8 @@ impl Session {
                 let recientes = self.last_histogram.lock().expect("histograma");
                 recientes.iter().filter(|(_, h)| matches!(h, HistogramaVista::PorContar(_))).count()
             },
+            source_marks: self.marcas_contadas.load(Ordering::Relaxed),
+            source_marks_bytes: self.marcas.lock().expect("marcas").iter().map(|m| m.codes.len()).sum(),
         }
     }
 
@@ -323,7 +404,7 @@ impl Session {
     /// Las motas y pelusas que se ven dentro del recorte de `d`, para revisarlas (0.5, DT085): no cambia nada. Sólo en una
     /// película; en una foto digital, error.
     pub fn find_dust(&self, d: &Develop, sensibilidad: f64) -> Result<Vec<Mota>> {
-        d.validate()?;
+        self.comprobar(d)?;
         // antes de buscar, que cuesta
         retoque::pelicula(d)?;
         retoque::buscar(&self.motas_de(d), &self.working_for(d), d, sensibilidad)
@@ -331,13 +412,13 @@ impl Session {
 
     /// `d` con las motas `motas` quitadas: cada una, un retoque.
     pub fn remove_dust(&self, d: &Develop, motas: &[Mota]) -> Result<Develop> {
-        d.validate()?;
+        self.comprobar(d)?;
         retoque::quitar(&self.working_for(d), d, motas)
     }
 
     /// Un clic o un arrastre de la herramienta de retocar en la vista ([`retoque::marcado`]).
     pub fn retouch(&self, d: &Develop, puntos: &[[f64; 2]], radio: f64) -> Result<Develop> {
-        d.validate()?;
+        self.comprobar(d)?;
         let b = (d.interpretation.material != Material::Digital && puntos.len() == 1).then(|| self.motas_de(d));
         let src = self.working_for(d);
         let m = retoque::marcado(b.as_deref(), &src, d, puntos, radio)?;
@@ -346,7 +427,7 @@ impl Session {
 
     /// Los retoques de `d` donde se ven, en su orden.
     pub fn retouches(&self, d: &Develop) -> Result<Vec<Mota>> {
-        d.validate()?;
+        self.comprobar(d)?;
         let img = self.engine.image();
         Ok(retoque::en_vista(img.width as usize, img.height as usize, d))
     }
@@ -362,7 +443,17 @@ impl Session {
     /// `render`, para enseñarlo: con la GPU puesta, una vista de 8 bits sin marca se entrega sin contar antes su histograma,
     /// que se cuenta de esos mismos píxeles cuando se pide (T043). Las demás, como `render`.
     pub fn render_view(&self, doc: &Document, req: RenderRequest, cancel: &AtomicBool) -> Result<SharedView<'_>> {
-        self.render_con(doc, req, cancel, true)
+        let v = self.render_con(doc, req, cancel, true)?;
+        // Se apunta sin quedársela: mientras la enseñe quien la pidió, se puede leer (T086); después no ocupa nada.
+        if let Document::V2(d) = doc
+            && req.bits == 8
+            && !req.clip_overlay
+        {
+            let mut vistas = self.vistas.lock().expect("vistas");
+            vistas.retain(|(v, b)| v != d.as_ref() && b.strong_count() > 0);
+            vistas.push((d.as_ref().clone(), Arc::downgrade(&v.buffer)));
+        }
+        Ok(v)
     }
 
     fn render_con(
@@ -429,7 +520,7 @@ impl Session {
         space: OutputSpace,
         cancel: &AtomicBool,
     ) -> Result<RenderBuffer> {
-        self.render_v2_en(d, Caja::Lado(max_side), bits, space, cancel, true, true)
+        self.render_v2_en(d, Caja::Lado(max_side), bits, space, cancel, Mirada::default())
     }
 
     /// Calcula ya, en el pool de fondo y esperándolo (sólo la CPU), los modelos de ruido de toda la foto que necesitará el primer borrador de un
@@ -443,7 +534,7 @@ impl Session {
         if !self.gpu.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        d.validate()?;
+        self.comprobar(d)?;
         let src = self.source_for(d);
         let req = peticion(&src, d, Caja::Lado(max_side), VIEW_SPACE, OutputDepth::U8, recortar);
         let mut ajustes = d.effective();
@@ -451,9 +542,7 @@ impl Session {
             ajustes.detail.nr_color = 25.0;
         }
         // En el pool de fondo (QoS `utility`, `fondo`): sus hilos no quitan CPU a la vista.
-        Ok(crate::fondo::de_fondo(|| {
-            lightcraft_gpu::prewarm_noise(&src, &SourceInfo::default(), &ajustes, &req, &self.cache)
-        }))
+        Ok(crate::fondo::de_fondo(|| lightcraft_gpu::prewarm_noise(&src, &self.fuente(d), &ajustes, &req, &self.cache)))
     }
 
     /// La vista de la herramienta de recorte (I13.5, G3): la foto entera, orientada y volteada, sin el recorte ni su
@@ -463,7 +552,257 @@ impl Session {
         let Document::V2(d) = doc else {
             return Err(Error::InvalidEdit("el recorte es del revelado de 0.2".into()));
         };
-        let buffer = self.render_v2_en(d, Caja::Lado(max_side), 8, VIEW_SPACE, cancel, false, true)?;
+        let buffer = self.render_v2_en(
+            d,
+            Caja::Lado(max_side),
+            8,
+            VIEW_SPACE,
+            cancel,
+            Mirada { recortar: false, ..Mirada::default() },
+        )?;
+        Ok(Rendered { buffer, icc: perfiles::profile(VIEW_SPACE) })
+    }
+
+    /// La vista con la máscara `id` pintada encima de uno de los [`COLORES_MASCARA`] (T069, M3), con la cobertura con la que el
+    /// revelado aplica sus ajustes (`Overlay::Mask` de Lightcraft, con su opacidad de fábrica). No toca el histograma: es el de la foto.
+    pub fn render_mascara(
+        &self,
+        doc: &Document,
+        id: u32,
+        color: usize,
+        max_side: u32,
+        cancel: &AtomicBool,
+    ) -> Result<Rendered<'_>> {
+        let Document::V2(d) = doc else {
+            return Err(Error::InvalidEdit("las máscaras son del revelado de 0.2".into()));
+        };
+        let color = *COLORES_MASCARA
+            .get(color)
+            .ok_or_else(|| Error::InvalidEdit(format!("no hay ningún color {color} para ver una máscara")))?;
+        let encima = u16::try_from(id).map(|id| lightcraft_pipeline::Overlay::Mask {
+            id,
+            view: lightcraft_pipeline::MaskView::Color,
+            color,
+            opacity: 50,
+        });
+        let (Ok(encima), true) = (encima, d.develop.masks.iter().any(|m| m.id == id)) else {
+            return Err(Error::InvalidEdit(format!("no hay ninguna máscara {id}")));
+        };
+        self.render_encima(doc, encima, max_side, cancel)
+    }
+
+    /// La vista que ayuda a mover un deslizador (T088), la de Lightcraft al arrastrarlo con ⌥: en los de la luz, lo que se quema o se
+    /// pierde; en los de enfoque y ruido, lo que miran. `None` si ese control no tiene ninguna. No toca el histograma.
+    pub fn vista_de_control(id: &str) -> Option<lightcraft_pipeline::Overlay> {
+        lightcraft_pipeline::Overlay::for_control(id)
+    }
+
+    /// [`Session::vista_de_control`] del control `id`, revelada.
+    pub fn render_control(&self, doc: &Document, id: &str, max_side: u32, cancel: &AtomicBool) -> Result<Rendered<'_>> {
+        let encima = Self::vista_de_control(id)
+            .ok_or_else(|| Error::InvalidEdit(format!("el control «{id}» no tiene una vista propia")))?;
+        self.render_encima(doc, encima, max_side, cancel)
+    }
+
+    /// Las motas en negativo (T088), la «Visualize Spots» de Lightcraft: blanco donde algo pequeño destaca de lo de alrededor y
+    /// negro lo demás. `sensibilidad`, de 0 a 100: con más, las más tenues.
+    pub fn render_motas(
+        &self,
+        doc: &Document,
+        sensibilidad: u8,
+        max_side: u32,
+        cancel: &AtomicBool,
+    ) -> Result<Rendered<'_>> {
+        if sensibilidad > 100 {
+            return Err(Error::InvalidEdit(format!("la sensibilidad va de 0 a 100, y es {sensibilidad}")));
+        }
+        self.render_encima(doc, lightcraft_pipeline::Overlay::Spots(sensibilidad), max_side, cancel)
+    }
+
+    /// La vista de 8 bits con lo que Lightcraft pinta encima.
+    fn render_encima(
+        &self,
+        doc: &Document,
+        encima: lightcraft_pipeline::Overlay,
+        max_side: u32,
+        cancel: &AtomicBool,
+    ) -> Result<Rendered<'_>> {
+        let Document::V2(d) = doc else {
+            return Err(Error::InvalidEdit("esas vistas son del revelado de 0.2".into()));
+        };
+        let mirada = Mirada { encima, ..Mirada::default() };
+        let buffer = self.render_v2_en(d, Caja::Lado(max_side), 8, VIEW_SPACE, cancel, mirada)?;
+        Ok(Rendered { buffer, icc: perfiles::profile(VIEW_SPACE) })
+    }
+
+    /// El cuentagotas de los rangos (T069, M5): el color de la escena en el punto (`x`, `y`) de la vista recortada, de 0 a 1, en el
+    /// rango que diga `p` ([`crate::rangos::poner`]). Se lee como lo hace Lightcraft (`mask.sampleColor`): la media de 3 × 3
+    /// píxeles de la foto a 384 de lado, sin el grano. Devuelve el documento y la máscara elegida después.
+    pub fn pick_range(
+        &self,
+        d: &Develop,
+        activa: Option<u32>,
+        x: f64,
+        y: f64,
+        p: &serde_json::Value,
+    ) -> Result<(Develop, Option<u32>)> {
+        self.comprobar(d)?;
+        let (src, info, s) = (self.source_for(d), self.fuente(d), d.effective());
+        let en = en_la_foto(&src, &info, &s, x, y)?;
+        let req = lightcraft_pipeline::RenderRequest::fit(384, 384);
+        let lab = lightcraft_pipeline::color_range_sample(&src, &info, &s, &req, en)
+            .ok_or_else(|| Error::InvalidEdit("el punto está fuera de la foto".into()))?;
+        crate::rangos::poner(d, src.width as u32, src.height as u32, activa, lab, p)
+    }
+
+    /// Lo que se ve en el punto (`x`, `y`) de la vista de `d`, de 0 a 1 (T086): la media de sus 3 × 3 píxeles, revelados a 16 bits en
+    /// sRGB al tamaño de esa vista. Hace falta que se esté enseñando, a 8 bits y sin nada pintado encima.
+    pub fn read_point(&self, d: &Develop, x: f64, y: f64) -> Result<Punto> {
+        self.comprobar(d)?;
+        let (w, h) = self.vista_de(d).map(|v| (v.width as usize, v.height as usize)).ok_or_else(|| {
+            Error::InvalidEdit("no se está enseñando esta foto sin marcas encima: no hay valores que leer".into())
+        })?;
+        let dentro = |t: f64| (0.0..=1.0).contains(&t);
+        if !dentro(x) || !dentro(y) || w == 0 || h == 0 {
+            return Err(Error::InvalidEdit(format!("el punto ({x}, {y}) está fuera de la foto")));
+        }
+        let (cx, cy) = (((x * w as f64) as usize).min(w - 1), ((y * h as f64) as usize).min(h - 1));
+        let m = leer::margen(w.max(h));
+        let tramo = |c: usize, n: usize, m: usize| (c.saturating_sub(m), (c + m + 1).min(n));
+        let efectivo = d.effective();
+        // La claridad y la neblina miran la foto entera: de un trozo, Lightcraft estima la neblina con una miniatura de 384 px y la
+        // claridad con otra rejilla, y en una foto con grano el valor se va de 1 a 3 niveles. De los demás controles, ninguno.
+        let entera = efectivo.effects.clarity != 0.0
+            || efectivo.effects.dehaze != 0.0
+            || efectivo.masks.iter().any(|m| m.adjust.clarity != 0.0 || m.adjust.dehaze != 0.0);
+        let ((x0, x1), (y0, y1)) = if entera { ((0, w), (0, h)) } else { (tramo(cx, w, m), tramo(cy, h, m)) };
+        let src = self.source_for(d);
+        let window = (!entera).then_some(PixelWindow { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+        let req = peticion(&src, d, Caja::Exacta(w, h), OutputSpace::Srgb, OutputDepth::U16, true);
+        let req = lightcraft_pipeline::RenderRequest { window, ..req };
+        // Con sus propias etapas guardadas: leer un punto no echa las de la vista.
+        let r = render_cached(&src, &self.fuente(d), &efectivo, &req, &self.cache_punto);
+        let Some(DeepSamples::U16(v)) = r.deep.map(|d| d.samples) else {
+            return Err(Error::Internal("Lightcraft no devolvió el render de 16 bits".into()));
+        };
+        let (ancho, canales) = (x1 - x0, v.len() / ((x1 - x0) * (y1 - y0)));
+        if canales < 3 || v.len() != canales * ancho * (y1 - y0) {
+            return Err(Error::Internal("el render del punto no cuadra con su tamaño".into()));
+        }
+        let ((ax, bx), (ay, by)) = (tramo(cx, w, 1), tramo(cy, h, 1));
+        let mut suma = [0.0f32; 3];
+        for i in (ay..by).flat_map(|b| (ax..bx).map(move |a| (b - y0) * ancho + a - x0)) {
+            (0..3).for_each(|c| suma[c] += f32::from(v[i * canales + c]));
+        }
+        let n = ((bx - ax) * (by - ay)) as f32 * 65_535.0;
+        Ok(leer::punto(suma.map(|s| s / n)))
+    }
+
+    /// Lo que la película quita de luz en el punto (`x`, `y`) de la vista, de 0 a 1, sobre su base (T086): es del negativo, y no
+    /// cambia con los ajustes de la foto. `None` si no se sabe cuál es la base: ni se ha elegido ni se ve en el borde.
+    pub fn film_density(&self, d: &Develop, x: f64, y: f64) -> Result<Option<Densidad>> {
+        self.comprobar(d)?;
+        let Some(n) = &d.interpretation.negative else {
+            return Err(Error::InvalidEdit("la densidad es de un negativo, y el material es otro".into()));
+        };
+        let elegida = if n.advanced { n.base } else { None };
+        let Some(base) = elegida.or_else(|| self.base_del_escaneo(d)) else { return Ok(None) };
+        let luz = encuadre::color_del_escaneo(&self.working_for(d), &d.develop, x, y)?;
+        let sobre_base = [0, 1, 2].map(|c| tecnico::densidad(luz[c], base[c]));
+        let sin_imagen = sobre_base.iter().all(|v| *v < tecnico::SIN_IMAGEN);
+        Ok(Some(Densidad { sobre_base, sin_imagen, elegida: elegida.is_some() }))
+    }
+
+    /// La base de la película que se ve en el borde del escaneo, con las comprobaciones del técnico (T060). Se guarda la última:
+    /// se pregunta con cada movimiento del puntero y sólo cambia con el encuadre.
+    fn base_del_escaneo(&self, d: &Develop) -> Option<[f64; 3]> {
+        let clave = (d.interpretation.assign, d.interpretation.material, d.develop.orientation, d.develop.crop);
+        let mut guardada = self.base.lock().expect("base de la película");
+        if let Some((k, b)) = &*guardada
+            && *k == clave
+        {
+            return *b;
+        }
+        let b = if d.interpretation.material == Material::NegativeColour {
+            self.read_negative(d).ok().map(|l| l.base)
+        } else {
+            let src = self.working_for(d);
+            let entero =
+                lightcraft_develop::DevelopSettings { orientation: d.develop.orientation, ..Default::default() };
+            let mide = |s| encuadre::a_medir(&src, s, 0.0).map(encuadre::sin_ruido);
+            mide(&entero).ok().zip(mide(&d.develop).ok()).and_then(|(e, r)| tecnico::base_bn_de(&e, &r))
+        };
+        *guardada = Some((clave, b));
+        b
+    }
+
+    /// La vista de 8 bits de `d` que se está enseñando, si aún la tiene quien la pidió.
+    fn vista_de(&self, d: &Develop) -> Option<Arc<RenderBuffer>> {
+        let vistas = self.vistas.lock().expect("vistas");
+        vistas.iter().rev().find(|(v, _)| v == d).and_then(|(_, b)| b.upgrade())
+    }
+
+    /// La muestra de `d` que miden la forma de onda y el vectorscopio: de su vista, o de un revelado pequeño si no se está
+    /// enseñando sin marcas.
+    fn muestra_de(&self, d: &Develop) -> Result<lightcraft_raster::Rgba8> {
+        if let Some(v) = self.vista_de(d) {
+            return Ok(leer::muestra(&v));
+        }
+        Ok(leer::muestra(&self.render_v2(d, HISTOGRAM_SIDE, 8, VIEW_SPACE, &AtomicBool::new(false))?))
+    }
+
+    /// La forma de onda de `d`, en sRGB (T086).
+    pub fn waveform(&self, d: &Develop) -> Result<Waveform> {
+        Ok(Waveform::of_srgb8(&self.muestra_de(d)?))
+    }
+
+    /// El vectorscopio de `d`, en sRGB (T086).
+    pub fn vectorscope(&self, d: &Develop) -> Result<Vectorscope> {
+        Ok(Vectorscope::of_srgb8(&self.muestra_de(d)?))
+    }
+
+    /// Cuántos píxeles hay de cada L*, a* y b* en `d` (T095): una casilla por unidad, y el 0 de a* y b* en la 128.
+    pub fn lab_histogram(&self, d: &Develop) -> Result<LabHistogram> {
+        Ok(LabHistogram::of(&self.muestra_de(d)?, &ScopeSpace::SRGB))
+    }
+
+    /// El color que hay en el punto (`x`, `y`) de la vista recortada, de 0 a 1, donde actúa la herramienta (T081).
+    pub fn color_at(&self, d: &Develop, x: f64, y: f64, etapa: color_punto::Etapa) -> Result<color_punto::Color> {
+        self.comprobar(d)?;
+        let (src, info) = (self.source_for(d), self.fuente(d));
+        let en = en_la_foto(&src, &info, &d.effective(), x, y)?;
+        color_punto::medir(&src, &info, d, en, etapa)
+    }
+
+    /// La vista de 8 bits con lo que alcanza el color por punto `i` como es (sin su ajuste) y lo demás en gris y más oscuro (T081). Se
+    /// mide donde el punto actúa, no sobre la imagen acabada. No toca el histograma: es el de la foto.
+    pub fn render_alcance(&self, doc: &Document, i: usize, max_side: u32, cancel: &AtomicBool) -> Result<Rendered<'_>> {
+        let Document::V2(d) = doc else {
+            return Err(Error::InvalidEdit("el color por punto es del revelado de 0.2".into()));
+        };
+        self.comprobar(d)?;
+        if d.renders_bw() {
+            return Err(Error::InvalidEdit(color_punto::MOTIVO_BN.into()));
+        }
+        let d = d.con_encendida(crate::inspector::COLOR_PUNTO);
+        let mut sin = d.clone().into_owned();
+        let Some(p) = sin.develop.point_colors.get_mut(i) else {
+            return Err(Error::InvalidEdit(format!("no hay ningún color cogido con el número {i}")));
+        };
+        (p.hue_shift, p.sat_shift, p.lum_shift, p.variance) = Default::default();
+        let caja = Caja::Lado(max_side);
+        let mut buffer = self.render_v2_en(&sin, caja, 8, VIEW_SPACE, cancel, Mirada::default())?;
+        let src = self.source_for(&d);
+        let req = peticion(&src, &d, caja, VIEW_SPACE, OutputDepth::U8, true);
+        let [pesos, _] = lightcraft_pipeline::colorops::point_range(&src, &self.fuente(&d), &d.effective(), &req, i)
+            .map_err(Error::InvalidEdit)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        if (pesos.width, pesos.height) != (buffer.width as usize, buffer.height as usize) {
+            return Err(Error::InvalidEdit("el alcance y la vista no miden lo mismo".into()));
+        }
+        color_punto::apagar_lo_demas(&mut buffer.data, &pesos.data);
         Ok(Rendered { buffer, icc: perfiles::profile(VIEW_SPACE) })
     }
 
@@ -471,7 +810,6 @@ impl Session {
     /// sobre el tamaño recortado, como la exportación de Lightcraft; I13.4, X1). Con `recortar` apagado, la foto entera sin
     /// el recorte (la vista de la herramienta de recorte, I13.5, G3). Con `vista`, una salida de 8 bits va por la GPU si la
     /// sesión la tiene encendida (I13.6, F2); la exportación la pide sin `vista`: siempre por la CPU.
-    #[allow(clippy::too_many_arguments)]
     fn render_v2_en(
         &self,
         d: &Develop,
@@ -479,10 +817,9 @@ impl Session {
         bits: u8,
         space: OutputSpace,
         cancel: &AtomicBool,
-        recortar: bool,
-        vista: bool,
+        Mirada { recortar, vista, encima }: Mirada,
     ) -> Result<RenderBuffer> {
-        d.validate()?;
+        self.comprobar(d)?;
         if bits != 8 && bits != 16 {
             return Err(Error::InvalidEdit(format!("salida de {bits} bits")));
         }
@@ -497,13 +834,14 @@ impl Session {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
-        let req = peticion(&src, d, caja, space, depth, recortar);
+        let req =
+            lightcraft_pipeline::RenderRequest { overlay: encima, ..peticion(&src, d, caja, space, depth, recortar) };
         self.renders.fetch_add(1, Ordering::Relaxed);
         let ajustes = d.effective();
-        let info = SourceInfo::default();
+        let info = &self.fuente(d);
         let gpu = vista && depth == OutputDepth::U8 && self.gpu.load(Ordering::Relaxed);
         let t_render = Instant::now();
-        let r = match gpu.then(|| lightcraft_gpu::try_render(&src, &info, &ajustes, &req, Some(&self.cache))) {
+        let r = match gpu.then(|| lightcraft_gpu::try_render(&src, info, &ajustes, &req, Some(&self.cache))) {
             Some(Ok(r)) => {
                 self.gpu_renders.fetch_add(1, Ordering::Relaxed);
                 *self.gpu_fallback.lock().expect("motivo de la GPU") = None;
@@ -517,9 +855,9 @@ impl Session {
                         .unwrap_or_else(|| "la GPU no hace esta vista (`lightcraft_gpu::handles`)".into()),
                 };
                 *self.gpu_fallback.lock().expect("motivo de la GPU") = Some(motivo);
-                render_cached(&src, &info, &ajustes, &req, &self.cache)
+                render_cached(&src, info, &ajustes, &req, &self.cache)
             }
-            None => render_cached(&src, &info, &ajustes, &req, &self.cache),
+            None => render_cached(&src, info, &ajustes, &req, &self.cache),
         };
         let ms_render = t_render.elapsed().as_secs_f64() * 1e3;
         if cancel.load(Ordering::Relaxed) {
@@ -580,11 +918,37 @@ impl Session {
         Ok(out)
     }
 
+    /// «Recortar al fotograma» (T097): `d` con el recorte y el giro que dejan sólo el fotograma que hay en el escaneo de un negativo de
+    /// 35 mm con margen, vuelto a medir dentro. Se busca en el escaneo entero, sea cual sea su recorte. Si no se ve con seguridad, por
+    /// qué, y la foto se queda como está.
+    pub fn crop_to_frame(&self, d: &Develop) -> Result<std::result::Result<Develop, Motivo>> {
+        self.comprobar(d)?;
+        let bn = match d.interpretation.material {
+            Material::NegativeColour => false,
+            Material::NegativeBw => true,
+            _ => return Err(Error::InvalidEdit("recortar al fotograma es de un negativo".into())),
+        };
+        let src = self.working_for(d);
+        let src = match d.develop.orientation {
+            lightcraft_geom::Orientation::Normal => src,
+            o => Arc::new(src.oriented(o)),
+        };
+        let elegida = d.interpretation.negative.as_ref().and_then(|n| n.base);
+        let ppi = self.engine.resolution().map(|r| r.ppi().0);
+        let f = match fotograma::halla(&src, ppi, bn, elegida) {
+            Ok(f) => f,
+            Err(m) => return Ok(Err(m)),
+        };
+        let mut out = d.clone();
+        out.develop.crop.geometry = f.recorte(src.width, src.height);
+        self.measure_negative(&out, DEFAULT_BORDER).map(Ok)
+    }
+
     /// Lo que se lee en un negativo color: la base de su película y las densidades de la foto (T060). La base es la elegida con
     /// el cuentagotas o, sin ella, la que se ve en el borde del escaneo entero (el recorte suele dejarlo fuera); la foto que
     /// se lee es la del recorte.
     pub fn read_negative(&self, d: &Develop) -> Result<Lectura> {
-        d.validate()?;
+        self.comprobar(d)?;
         let n = self.negativo_color(d)?;
         let src = self.working_for(d);
         let entero = lightcraft_develop::DevelopSettings { orientation: d.develop.orientation, ..Default::default() };
@@ -611,7 +975,7 @@ impl Session {
         let (src, cache) = (self.source_for(d), StageCache::default());
         let tapado = |d: &Develop| -> Result<[f64; 2]> {
             let req = peticion(&src, d, Caja::Lado(480), VIEW_SPACE, OutputDepth::U16, true);
-            match render_cached(&src, &SourceInfo::default(), &d.effective(), &req, &cache).deep {
+            match render_cached(&src, &self.fuente(d), &d.effective(), &req, &cache).deep {
                 Some(b) => match b.samples {
                     DeepSamples::U16(v) => Ok(tecnico::tapado(&v, b.width, lectura.foto)),
                     _ => Err(Error::Internal("Lightcraft devolvió otro tipo de muestras".into())),
@@ -660,7 +1024,7 @@ impl Session {
     /// escena gris; si no, la escena con su color. Como en Lightcraft, cambiarlo vuelve a medir el escaneo. Sólo en un
     /// negativo color: el positivo de un B/N es gris.
     pub fn with_negative_balance(&self, d: &Develop, neutral: bool) -> Result<Develop> {
-        d.validate()?;
+        self.comprobar(d)?;
         if d.interpretation.material != Material::NegativeColour {
             return Err(Error::InvalidEdit(
                 "el equilibrio de la medida es de la conversión de un negativo color".into(),
@@ -676,35 +1040,14 @@ impl Session {
     }
 
     fn pick_negative(&self, d: &Develop, x: f64, y: f64, gris: bool) -> Result<Develop> {
-        d.validate()?;
+        self.comprobar(d)?;
         let Some(n) = &d.interpretation.negative else {
             return Err(Error::InvalidEdit("la base se elige en un negativo, y el material es otro".into()));
         };
         if !(x.is_finite() && y.is_finite()) {
             return Err(Error::InvalidEdit(format!("el punto ({x}, {y}) no es un número")));
         }
-        let src = self.working_for(d);
-        let s = &d.develop;
-        let encuadre =
-            lightcraft_develop::DevelopSettings { orientation: s.orientation, crop: s.crop, ..Default::default() };
-        let frame = lightcraft_pipeline::frame_for(&src, &SourceInfo::default(), &encuadre, true);
-        let r = frame.crop.rect_px(frame.ow, frame.oh);
-        let lado = |v: f64| if v.is_finite() { v.round().clamp(1.0, 65536.0) as usize } else { 1 };
-        let (w, h) = (lado(r.x1 - r.x0), lado(r.y1 - r.y0));
-        let (px, py) =
-            frame.out_to_oriented(w, h).apply_real(x.clamp(0.0, 1.0) * w as f64, y.clamp(0.0, 1.0) * h as f64);
-        let o = src.oriented(s.orientation);
-        if o.width == 0 || o.height == 0 {
-            return Err(Error::InvalidEdit("el escaneo no tiene píxeles".into()));
-        }
-        let en = |v: f64, n: usize| if v.is_finite() { (v.floor() as isize).clamp(0, n as isize - 1) } else { 0 };
-        let (cx, cy) = (en(px, o.width), en(py, o.height));
-        let radio = (o.width.max(o.height) / 200).clamp(2, 32) as isize;
-        let vecinos: Vec<[f32; 3]> = (-radio..=radio)
-            .flat_map(|dy| (-radio..=radio).map(move |dx| (dx, dy)))
-            .map(|(dx, dy)| o.get_clamped(cx + dx, cy + dy))
-            .collect();
-        let color = lightcraft_pipeline::negative::scan_colour_mean(&vecinos);
+        let color = encuadre::color_del_escaneo(&self.working_for(d), &d.develop, x, y)?;
         let mut out = if n.measured.is_none() { self.measure_negative(d, DEFAULT_BORDER)? } else { d.clone() };
         if let Some(n) = out.interpretation.negative.as_mut() {
             n.advanced = true;
@@ -757,6 +1100,61 @@ impl Session {
         geometria::perspectiva(d, src.width as u32, src.height as u32, &geometria::fuente_de_analisis(&src), p)
     }
 
+    /// «Auto» de la luz (T079): la exposición y los tonos que pide lo que hay dentro del recorte.
+    pub fn auto_light(&self, d: &Develop) -> Result<Develop> {
+        self.comprobar(d)?;
+        automatico::luz_automatica(&self.source_for(d), &self.fuente(d), d)
+    }
+
+    /// El balance de blancos automático (T079).
+    pub fn auto_balance(&self, d: &Develop) -> Result<Develop> {
+        self.comprobar(d)?;
+        automatico::balance_automatico(self.engine.image(), &self.source_for(d), &self.fuente(d), d)
+    }
+
+    /// La luz y el balance en una orden (T100): el balance sólo si hay una dominante clara.
+    pub fn auto_fix(&self, d: &Develop) -> Result<Develop> {
+        self.comprobar(d)?;
+        automatico::luz_y_balance(self.engine.image(), &self.source_for(d), &self.fuente(d), d)
+    }
+
+    /// El cuentagotas del balance (T079): lo que hay en el punto (`x`, `y`) de la vista, de 0 a 1, sale gris. Donde no se puede
+    /// leer un color, error.
+    pub fn pick_balance(&self, d: &Develop, x: f64, y: f64) -> Result<automatico::Balance> {
+        self.pick_balance_sized(d, x, y, 0.0)
+    }
+
+    /// Igual, midiendo un cuadro de `part` lados largos de la foto (`PARTE_CUENTAGOTAS`); 0, el de siempre.
+    pub fn pick_balance_sized(&self, d: &Develop, x: f64, y: f64, part: f64) -> Result<automatico::Balance> {
+        self.comprobar(d)?;
+        automatico::balance_en(self.engine.image(), &self.source_for(d), &self.fuente(d), d, (x, y), part)
+    }
+
+    /// Los píxeles que tiene de lado el cuadro que mide el cuentagotas con `part`.
+    pub fn balance_side(&self, part: f64) -> Result<u32> {
+        let i = self.engine.image();
+        Ok(2 * automatico::radio(i.width as usize, i.height as usize, part)? as u32 + 1)
+    }
+
+    /// La mezcla del blanco y negro según los colores de la foto (T079); la foto pasa a blanco y negro.
+    pub fn auto_bw_mix(&self, d: &Develop) -> Result<Develop> {
+        self.comprobar(d)?;
+        automatico::mezcla_bn_automatica(&self.source_for(d), &self.fuente(d), d)
+    }
+
+    /// Cuántos píxeles de lo que hay dentro del recorte entran en cada nivel (256) de la curva de puntos `canal` (T080): lo que se
+    /// dibuja detrás de ella. No depende de esa curva ni de lo que va después.
+    pub fn curve_histogram(&self, d: &Develop, canal: &str) -> Result<Vec<u32>> {
+        self.comprobar(d)?;
+        curva::histograma(&self.source_for(d), &self.fuente(d), d, canal)
+    }
+
+    /// Por qué sitio de la curva `canal`, de 0 a 1, entra lo que hay en el punto (`x`, `y`) de la vista, de 0 a 1 (T080).
+    pub fn curve_input(&self, d: &Develop, canal: &str, x: f64, y: f64) -> Result<f64> {
+        self.comprobar(d)?;
+        curva::valor_en(&self.source_for(d), &self.fuente(d), d, canal, x, y)
+    }
+
     /// Mide el velo de una diapositiva en la franja de `border` de cada lado (la montura): el negro de cada canal (la media),
     /// en Rec.2020 lineal. Si la franja no parece una montura (oscura y uniforme), es un error que
     /// lo dice, no una medida: restar una zona con imagen hundiría las sombras.
@@ -803,7 +1201,7 @@ impl Session {
     /// código máximo, o en 0) se cuenta en el original y manda sobre lo del revelado. Arriba basta un píxel
     /// del bloque (no se esconde una mancha pequeña); abajo, más de la mitad (un píxel suelto en 0 puede ser ruido). Con geometría
     /// (recorte, giro, perspectiva, orientación u óptica), el original pasa por la misma transformación que el revelado
-    /// (I13.5, G5, `capture_codes_con_geometria`).
+    /// (I13.5, G5, `contar_con_geometria`).
     pub fn capture_map(&self, doc: &Document, max_side: u32) -> Result<CaptureMap> {
         let Document::V2(d) = doc else {
             return Err(Error::InvalidEdit("el mapa de lo no capturado es del proceso 2".into()));
@@ -816,16 +1214,17 @@ impl Session {
             counts[c as usize] += 1;
         }
         // De la foto entera, también con recorte (T035).
-        let outside_working_gamut =
-            self.working_for(d).data.par_iter().filter(|p| outside_working_gamut(p)).count() as u64;
+        // Un RAW no tiene un tope en 1: lo que pasa de ahí es margen, y lo negativo, ruido del sensor.
+        let fuera = |p: &&[f32; 3]| !self.is_raw() && outside_working_gamut(p);
+        let outside_working_gamut = self.working_for(d).data.par_iter().filter(fuera).count() as u64;
         Ok(CaptureMap { width: buf.width, height: buf.height, codes, counts, outside_working_gamut })
     }
 
     /// Si la geometría es neutra: sin recorte, giro, perspectiva, orientación ni óptica que mueva píxeles, el original y la
     /// vista casan por bloques de píxeles enteros.
     fn geometria_neutra(&self, d: &Develop) -> bool {
-        let s = &d.develop;
-        let def = lightcraft_develop::DevelopSettings::default();
+        let s = &d.visible().develop;
+        let def = crate::documento::por_defecto();
         // La óptica, como la mira Lightcraft: deforma si mueve píxeles (distorsión, aberración cromática, perfil con
         // datos de objetivo, que un escaneo no trae); el viñeteo y el desflecado no mueven nada.
         let (w0, h0) = (self.engine.image().width as f64, self.engine.image().height as f64);
@@ -833,16 +1232,56 @@ impl Session {
         s.geometry.is_identity() && s.crop == def.crop && s.orientation == def.orientation && !optica
     }
 
-    /// Los códigos de `capture` de una vista de 8 bits (RGBX), píxel a píxel. Con la geometría neutra, cada píxel de la
-    /// vista mira su bloque de píxeles del original; con geometría (I13.5, G5), los píxeles del original cuyo centro cae en
-    /// él por la transformación del revelado (`capture_codes_con_geometria`).
+    /// Los códigos de `capture` de una vista de 8 bits (RGBX), píxel a píxel: lo del original manda, y donde no hay nada
+    /// suyo, lo del revelado. Fuera de la foto no se marca nada.
     fn capture_codes(&self, buf: &RenderBuffer, d: &Develop) -> Result<Vec<u8>> {
         let RenderData::U8(v) = &buf.data else {
             return Err(Error::Internal("el render de 8 bits no es de 8 bits".into()));
         };
-        if !self.geometria_neutra(d) {
-            return Ok(self.capture_codes_con_geometria(v, buf.width as usize, buf.height as usize, d));
+        let original = self.marca_del_original(d, buf.width as usize, buf.height as usize);
+        let codes = original.par_iter().zip(v.as_chunks::<4>().0).map(|(&c, p)| match c {
+            FUERA_DE_LA_FOTO => capture::OK,
+            capture::OK if p[..3].contains(&255) => capture::RENDER_HIGH,
+            capture::OK if p[..3].contains(&0) => capture::RENDER_LOW,
+            c => c,
+        });
+        Ok(codes.collect())
+    }
+
+    /// Lo del original en una vista de `rw` × `rh`, de lo guardado o contándolo (T035). Con la geometría neutra, cada píxel de
+    /// la vista mira su bloque de píxeles del original; con geometría (I13.5, G5), los píxeles del original cuyo centro cae en
+    /// él por la transformación del revelado.
+    fn marca_del_original(&self, d: &Develop, rw: usize, rh: usize) -> Arc<Vec<u8>> {
+        let img = self.engine.image();
+        let (w, h) = (img.width as usize, img.height as usize);
+        let geometria =
+            (!self.geometria_neutra(d)).then(|| Frame::with_lens(w.max(1), h.max(1), &d.effective(), true, None));
+        {
+            let mut marcas = self.marcas.lock().expect("marcas");
+            if let Some(i) = marcas.iter().position(|m| (m.ancho, m.alto) == (rw, rh) && m.geometria == geometria) {
+                let m = marcas.remove(i);
+                let codes = m.codes.clone();
+                marcas.push(m);
+                return codes;
+            }
         }
+        self.marcas_contadas.fetch_add(1, Ordering::Relaxed);
+        let codes = Arc::new(match &geometria {
+            None => self.contar_por_bloques(rw, rh),
+            Some(f) => self.contar_con_geometria(f, rw, rh),
+        });
+        let mut marcas = self.marcas.lock().expect("marcas");
+        // una por tamaño: moviendo la geometría, la de antes ya no sirve
+        marcas.retain(|m| (m.ancho, m.alto) != (rw, rh));
+        if marcas.len() >= MARCAS_GUARDADAS {
+            marcas.remove(0);
+        }
+        marcas.push(MarcaDelOriginal { geometria, ancho: rw, alto: rh, codes: codes.clone() });
+        codes
+    }
+
+    /// Lo del original con la geometría neutra, por bloques de píxeles enteros.
+    fn contar_por_bloques(&self, rw: usize, rh: usize) -> Vec<u8> {
         let img = self.engine.image();
         let (w, h) = (img.width as usize, img.height as usize);
         let ch = img.channels as usize;
@@ -854,8 +1293,7 @@ impl Session {
                 Pixels::U16(p) => p[i] as u32,
             }
         };
-        let (rw, rh) = (buf.width as usize, buf.height as usize);
-        let codes: Vec<u8> = (0..rw * rh)
+        (0..rw * rh)
             .into_par_iter()
             .map(|r| {
                 let (rx, ry) = (r % rw, r / rw);
@@ -870,30 +1308,24 @@ impl Session {
                         total += 1;
                     }
                 }
-                let p = &v[r * 4..r * 4 + 3];
                 if alto {
                     capture::SOURCE_HIGH
                 } else if 2 * bajos > total {
                     capture::SOURCE_LOW
-                } else if p.contains(&255) {
-                    capture::RENDER_HIGH
-                } else if p.contains(&0) {
-                    capture::RENDER_LOW
                 } else {
                     capture::OK
                 }
             })
-            .collect();
-        Ok(codes)
+            .collect()
     }
 
-    /// `capture_codes` con geometría (I13.5, G5, DT050): el `Frame` del revelado de Lightcraft (orientación, volteos,
+    /// Lo del original con geometría (I13.5, G5, DT050): el `Frame` del revelado de Lightcraft (orientación, volteos,
     /// recorte, giro, perspectiva y óptica). Cada píxel del original cuenta en el píxel de la vista donde cae su centro
     /// (`mask_to_out`, sobre la foto antes de la deformación): recortado arriba si alguno lo está, abajo si lo está más de la
     /// mitad. Cuenta también el píxel del original bajo su centro (`out_to_mask`), el que la vista enseña ahí, si su centro
     /// no cayó ya en él: con giro a resolución completa la cuadrícula cae torcida y puede caer en el vecino, y al ampliar no
     /// cae ninguno. Sin ninguno de los dos, está fuera de la foto y no hay nada que marcar (ni lo del revelado).
-    fn capture_codes_con_geometria(&self, v: &[u8], rw: usize, rh: usize, d: &Develop) -> Vec<u8> {
+    fn contar_con_geometria(&self, frame: &Frame, rw: usize, rh: usize) -> Vec<u8> {
         use std::sync::atomic::AtomicU32;
         let img = self.engine.image();
         let (w, h) = (img.width as usize, img.height as usize);
@@ -911,7 +1343,6 @@ impl Session {
             let i = (y * w + x) * ch;
             ((0..color).any(|c| code(i + c) == max), (0..color).any(|c| code(i + c) == 0))
         };
-        let frame = lightcraft_pipeline::geometry::Frame::with_lens(w.max(1), h.max(1), &d.effective(), true, None);
         let orient = frame.orient;
         let foto = frame.for_mask(true);
         let a_vista = foto.mask_to_out(rw, rh);
@@ -961,18 +1392,13 @@ impl Session {
                 }
                 if n == 0 {
                     // fuera de la foto: nada que marcar (ni lo del revelado: allí no hay foto)
-                    return capture::OK;
+                    return FUERA_DE_LA_FOTO;
                 }
                 let (alto, bajo) = (n_altos > 0, 2 * n_bajos > n);
-                let p = &v[r * 4..r * 4 + 3];
                 if alto {
                     capture::SOURCE_HIGH
                 } else if bajo {
                     capture::SOURCE_LOW
-                } else if p.contains(&255) {
-                    capture::RENDER_HIGH
-                } else if p.contains(&0) {
-                    capture::RENDER_LOW
                 } else {
                     capture::OK
                 }
@@ -1130,11 +1556,26 @@ impl Session {
         dest: Option<&Path>,
         cancel: &AtomicBool,
     ) -> Result<Encoded> {
+        self.encode_with_datos(doc, format, to, opciones, &Datos::default(), dest, cancel)
+    }
+
+    /// [`Session::encode_with_options`] con lo que se ha escrito a mano de la foto en lugar de lo que diga el fichero (T018).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_datos(
+        &self,
+        doc: &Document,
+        format: ExportFormat,
+        to: Option<StandardSpace>,
+        opciones: &ExportOptions,
+        datos: &Datos,
+        dest: Option<&Path>,
+        cancel: &AtomicBool,
+    ) -> Result<Encoded> {
         if opciones.metadata == MetadataPolicy::None && opciones.rights.as_ref().is_some_and(|r| !r.is_empty()) {
             // Lightcraft lo rechaza igual: sin metadatos, los derechos no irían a ninguna parte (y no se diría).
             return Err(Error::InvalidEdit("los derechos no se escriben con la política de metadatos «nada»".into()));
         }
-        let meta = self.metadatos.para_opciones(format, opciones);
+        let meta = self.metadatos.con(datos).para_opciones(format, opciones);
         let d = match doc {
             Document::V1(_) if opciones.resize.is_some() || opciones.sharpen != SharpenFor::None => {
                 return Err(Error::InvalidEdit(
@@ -1171,7 +1612,7 @@ impl Session {
             }
             None => Caja::Lado(0),
         };
-        let mut buf = self.render_v2_en(d, caja, bits, space, cancel, true, false)?;
+        let mut buf = self.render_v2_en(d, caja, bits, space, cancel, Mirada { vista: false, ..Mirada::default() })?;
         let (w, h) = (buf.width as usize, buf.height as usize);
         match &mut buf.data {
             RenderData::U8(v) => output_sharpen_u8(v, w, h, opciones.sharpen, opciones.sharpen_amount),
@@ -1179,6 +1620,12 @@ impl Session {
         }
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
+        }
+        if opciones.gray_if_neutral
+            && let Some(gris) = neutral_to_gray(&buf, perfiles::luminance_weights(space))
+        {
+            let perfil = format!("Gris ({})", space.label());
+            return self.engine.encode_export(&gris, perfiles::gray_profile(space), &perfil, format, &meta);
         }
         self.engine.encode_export(&buf, perfiles::profile(space), space.label(), format, &meta)
     }
@@ -1193,6 +1640,10 @@ impl Session {
 
     /// El espacio de la exportación del proceso 2 sin asignar ni convertir: el estándar del original o Display P3.
     pub fn export_space(&self) -> OutputSpace {
+        // La copia de un RAW va en el espacio de trabajo; la cámara no pidió ninguno.
+        if self.is_raw() {
+            return VIEW_SPACE;
+        }
         perfiles::standard_space(&self.engine.image().color).unwrap_or(VIEW_SPACE)
     }
 
@@ -1238,6 +1689,42 @@ fn peticion(
         Caja::Lado(max_side) => lightcraft_pipeline::RenderRequest::fit(max_side as usize, max_side as usize),
     };
     lightcraft_pipeline::RenderRequest { space, depth, apply_crop: recortar, ..base }
+}
+
+/// El punto (`x`, `y`) de la vista recortada, de 0 a 1, en la foto entera.
+fn en_la_foto(
+    src: &Arc<lightcraft_raster::Rgb32f>,
+    info: &SourceInfo,
+    ajustes: &lightcraft_develop::DevelopSettings,
+    x: f64,
+    y: f64,
+) -> Result<lightcraft_geom::Point> {
+    if !((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)) {
+        return Err(Error::InvalidEdit(format!("el punto ({x}, {y}) está fuera de la foto")));
+    }
+    let marco = lightcraft_pipeline::frame_for(src, info, ajustes, true);
+    // el borde de la vista es del último píxel
+    let dentro = |v: f64| v.min(1.0 - 1e-6);
+    Ok(marco.out_to_norm(1, 1).apply(lightcraft_geom::Point::new(dentro(x), dentro(y))))
+}
+
+/// Con qué se ve una máscara: rojo, verde, azul, amarillo y blanco (`OVERLAY_COLORS` de Lightcraft). En una foto muy roja, el rojo no
+/// se ve.
+pub const COLORES_MASCARA: [[u8; 3]; 5] =
+    [[230, 30, 40], [40, 200, 70], [40, 110, 240], [250, 210, 30], [255, 255, 255]];
+
+/// Cómo se mira un revelado (`render_v2_en`).
+#[derive(Clone, Copy)]
+struct Mirada {
+    recortar: bool,
+    vista: bool,
+    encima: lightcraft_pipeline::Overlay,
+}
+
+impl Default for Mirada {
+    fn default() -> Self {
+        Mirada { recortar: true, vista: true, encima: lightcraft_pipeline::Overlay::None }
+    }
 }
 
 /// Codifica RGB lineal (0..1) con `trc` a RGBA de 8 o 16 bits: como Lightcraft, 16 bits redondeando al más cercano y 8

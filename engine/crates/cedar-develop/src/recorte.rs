@@ -5,6 +5,8 @@
 //! y el tamaño del original. Mismas órdenes y mismos parámetros que allí, para juzgarlas con su oráculo
 //! (`tests/recorte.rs`, `fixtures/oraculo_recorte.json`).
 
+use std::borrow::Cow;
+
 use cedar_engine::{Error, Result};
 use lightcraft_develop::DevelopSettings;
 use lightcraft_geom::{
@@ -14,7 +16,7 @@ use lightcraft_geom::{
 use lightcraft_pipeline::geometry::Frame;
 use serde_json::Value;
 
-use crate::Develop;
+use crate::{Develop, apagadas};
 
 /// Las órdenes que entiende [`aplicar`], con los nombres de Lightcraft.
 pub const ORDENES: &[&str] = &[
@@ -36,7 +38,7 @@ pub const ORDENES: &[&str] = &[
 /// (`{"settings": {"geometry": {"constrain_crop": b}}}`). En Lightcraft pasan por su `set_develop`, que reencaja el recorte
 /// restringido: por eso van aquí, con el tamaño de la foto, y no por `Develop::set`. Se juzgan con su oráculo
 /// (`tests/geometria.rs`, `deslizadores`).
-pub const ORDENES_GEOMETRIA: &[&str] = &["develop.set", "develop.merge"];
+pub const ORDENES_GEOMETRIA: &[&str] = &["develop.set", "develop.merge", "geometry.guides"];
 
 /// Los controles que `develop.set` acepta: los de las secciones que deforman la foto, con las que `encajar_restringido`
 /// reencaja el recorte restringido (la geometría y la óptica entera, como el `fit_constrained_crop` de Lightcraft, que
@@ -92,7 +94,24 @@ pub fn marco(ancho: u32, alto: u32, d: &DevelopSettings) -> (f64, f64) {
 
 /// Aplica una orden de recorte al documento de una foto de `ancho` × `alto` (el original, sin orientar). Un error deja
 /// el documento como estaba, como en Lightcraft.
+///
+/// Con secciones apagadas (T083), se recorta lo que se ve; mover algo de la geometría o de la óptica las enciende, y girar la foto
+/// gira también la geometría apagada.
 pub fn aplicar(doc: &Develop, ancho: u32, alto: u32, orden: &str, p: &Value) -> Result<Develop> {
+    let suya = match orden {
+        "develop.set" => p.get("control").and_then(Value::as_str).and_then(apagadas::seccion_de),
+        "develop.merge" | "geometry.guides" => Some("geometria"),
+        _ => None,
+    };
+    let doc = suya.map_or(Cow::Borrowed(doc), |s| doc.con_encendida(s));
+    let mut out = doc.sobre_lo_visible(&[], |d| aplicar_a(d, ancho, alto, orden, p), |d| d)?;
+    if matches!(orden, "photo.rotateLeft" | "photo.rotateRight") && out.sections_off.contains("geometria") {
+        apagadas::geometria_de(&mut out, &aplicar_a(&doc.con_encendida("geometria"), ancho, alto, orden, p)?);
+    }
+    Ok(out)
+}
+
+fn aplicar_a(doc: &Develop, ancho: u32, alto: u32, orden: &str, p: &Value) -> Result<Develop> {
     let antes = &doc.develop;
     let mut d = antes.clone();
     let (w, h) = marco(ancho, alto, antes);
@@ -135,6 +154,7 @@ pub fn aplicar(doc: &Develop, ancho: u32, alto: u32, orden: &str, p: &Value) -> 
                 })?;
             d.geometry.constrain_crop = c;
         }
+        "geometry.guides" => crate::lineas::fijar(&mut d, p),
         // girar y voltear no pasan por `set_develop` en Lightcraft (van en un lote de `develop_op`): no reencajan
         "photo.rotateLeft" | "photo.rotateRight" => {
             girar(&mut d, antes, ancho, alto, orden == "photo.rotateRight");
@@ -459,8 +479,10 @@ fn proporcion(d: &mut DevelopSettings, w: f64, h: f64, p: &Value) -> Result<()> 
 }
 
 /// Un cuarto de vuelta: la orientación, el recorte (que vive en el marco orientado) y las máscaras giran con la foto, y
-/// la proporción bloqueada se da la vuelta (`rotate` de Lightcraft).
-fn girar(d: &mut DevelopSettings, antes: &DevelopSettings, ancho: u32, alto: u32, horario: bool) {
+/// la proporción bloqueada se da la vuelta (`rotate` de Lightcraft). El volteo va después de la orientación: con uno solo, para que
+/// lo que se ve gire a la derecha, la orientación tiene que girar a la izquierda. Lightcraft no lo mira, y gira al revés (T074).
+fn girar(d: &mut DevelopSettings, antes: &DevelopSettings, ancho: u32, alto: u32, derecha: bool) {
+    let horario = derecha != (d.crop.flip_h != d.crop.flip_v);
     d.orientation = d.orientation.rotated(horario);
     let vuelta = Orientation::Normal.rotated(horario);
     d.crop.geometry.rect = vuelta.map_norm_rect(d.crop.geometry.rect);
@@ -475,6 +497,14 @@ fn girar(d: &mut DevelopSettings, antes: &DevelopSettings, ancho: u32, alto: u32
         lightcraft_pipeline::mask_space::turn(m, vuelta);
     }
     d.crop.aspect = d.crop.aspect.map(|(w, h)| (h, w));
+    crate::geometria::girar(&mut d.geometry, horario);
+    // Las guías de la perspectiva van con lo que marcan; en Lightcraft se quedan donde estaban (T034, G4).
+    for (a, b) in &mut d.geometry.guides {
+        for p in [a, b] {
+            let (x, y) = vuelta.map(p.x, p.y, 1.0, 1.0);
+            *p = lightcraft_geom::Point::new(x, y);
+        }
+    }
 }
 
 // ------------------------------------------------------------------ la vista de la herramienta (I13.5, G3)
@@ -524,7 +554,8 @@ pub fn tamano_recortado(ancho: u32, alto: u32, d: &DevelopSettings) -> (f64, f64
 /// El «antes» de una comparación con el encuadre del revelado actual (I13.5, G3, DT047): el recorte (con su proporción y sus
 /// volteos), la orientación y la geometría de `de` sobre `base`, para que las dos mitades enseñen lo mismo de la foto.
 pub fn con_geometria_de(base: &Develop, de: &Develop) -> Develop {
-    let mut d = base.clone();
+    let de = de.visible();
+    let mut d = base.con_encendida("geometria").into_owned();
     d.develop.crop = de.develop.crop;
     d.develop.orientation = de.develop.orientation;
     d.develop.geometry = de.develop.geometry.clone();

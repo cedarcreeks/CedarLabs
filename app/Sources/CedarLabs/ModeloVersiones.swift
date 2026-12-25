@@ -34,7 +34,7 @@ extension Modelo {
 
     /// Guarda lo de la hoja. Un nombre vacío o repetido lo rechaza el motor: se dice en la hoja y no cambia nada.
     func guardarHojaVersion() {
-        guard let h = hojaVersion, let b = biblioteca, h.foto == seleccion else { return }
+        guard hayFoto, let h = hojaVersion, let b = biblioteca, h.foto == seleccion else { return }
         do {
             switch h.modo {
             case .nueva:
@@ -48,7 +48,7 @@ extension Modelo {
                 hojaVersion = nil
                 releerVersiones()
             }
-        } catch { hojaVersion?.error = "\(error)" }
+        } catch { hojaVersion?.error = frase(error) }
     }
 
     /// Pide confirmar el borrado de una versión. La actual no se borra (el motor tampoco lo deja): se dice, sin preguntar.

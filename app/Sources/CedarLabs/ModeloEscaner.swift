@@ -80,6 +80,7 @@ extension Modelo {
             } catch { fallos.append("\(f.url.lastPathComponent): \(error)") }
         }
         recargarBiblioteca()
+        entran(entradas)
         let destino = carrete.flatMap { id in carretes.first { $0.id == id }?.name }.map { "en el carrete «\($0)»" } ?? "sueltas"
         if !fallos.isEmpty {
             aviso = "Escaneadas pero sin entrar en la biblioteca: " + fallos.joined(separator: "; ")

@@ -4,7 +4,7 @@ import CedarKit
 extension Guion {
     /// Un negativo color con su borde sin exponer y una escena de cuadros grises (0.6, DT086): los de en medio, de una luz azulada
     /// que la medida de siempre reparte mal.
-    private func escribirNegativoConBorde(_ url: URL) throws -> Bool {
+    func escribirNegativoConBorde(_ url: URL) throws -> Bool {
         let (w, h, borde) = (900, 600, 50)
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 3,
                                          hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
@@ -66,9 +66,9 @@ extension Guion {
         exige(m.puedeCorregirElegidas && m.tituloCorregirElegidas.contains("5 elegidas"), "no se ofrece corregir las 5: \(m.tituloCorregirElegidas)")
         // Cancelar: ninguna cambia.
         m.corregirElegidasComoLaboratorio()
-        exige(m.tecnicoEnLote?.total == 5 && !m.puedeCorregirElegidas, "el lote no empezó, o se podría empezar otro")
-        m.cancelarTecnicoEnLote()
-        exige(await esperar(tope: 10) { m.tecnicoEnLote == nil } != nil && fotos.map { doc($0.id) } == antes && m.ultimoTecnicoEnLote == nil,
+        exige(m.medidaEnLote?.total == 5 && !m.puedeCorregirElegidas, "el lote no empezó, o se podría empezar otro")
+        m.cancelarMedidaEnLote()
+        exige(await esperar(tope: 10) { m.medidaEnLote == nil } != nil && fotos.map { doc($0.id) } == antes && m.ultimaMedidaEnLote == nil,
               "cancelar el lote cambió alguna foto, o no paró")
         // Entero, por el menú, con la segunda cambiada mientras se mira.
         let ruta = ["Edición", m.tituloCorregirElegidas]
@@ -76,16 +76,16 @@ extension Guion {
         let menu = elegirEnMenus(ruta)
         exige(menu, "«\(ruta[1])» no está en el menú o está apagada")
         // La segunda se mira la primera: se cambia después de mirarla y antes de que se guarde nada.
-        exige(await esperar(tope: 10) { (m.tecnicoEnLote?.miradas ?? 9) >= 1 } != nil && (1..<5).contains(m.tecnicoEnLote?.miradas ?? 9),
+        exige(await esperar(tope: 10) { (m.medidaEnLote?.miradas ?? 9) >= 1 } != nil && (1..<5).contains(m.medidaEnLote?.miradas ?? 9),
               "la prueba no llegó a tiempo de cambiar la foto")
         if case let .proceso2(d)? = doc(dos.id), let otro = try? d.fijando("light.exposure", 0.3) { try? b.guardar(Documento.proceso2(otro), foto: dos.id) }
         let cambiada = doc(dos.id)
         m.rehacerMiniaturas([dos.id])
         await capturar("20c_tecnico_lote")
-        exige(await esperar(tope: 20) { m.tecnicoEnLote == nil } != nil, "el lote no acabó")
-        guard let i = m.ultimoTecnicoEnLote else { return exige(false, "el lote no dejó informe (aviso: \(m.aviso ?? "-"))") }
-        exige(i.corregidas == [una.nombre, tres.nombre] || i.corregidas == [tres.nombre, una.nombre], "corregidas: \(i.corregidas)")
-        exige(i.cambiadas == [dos.nombre] && doc(dos.id) == cambiada, "pisó una que cambió mientras tanto: \(i.cambiadas)")
+        exige(await esperar(tope: 20) { m.medidaEnLote == nil } != nil, "el lote no acabó")
+        guard let i = m.ultimaMedidaEnLote else { return exige(false, "el lote no dejó informe (aviso: \(m.aviso ?? "-"))") }
+        exige(i.cambiadas == [una.nombre, tres.nombre] || i.cambiadas == [tres.nombre, una.nombre], "corregidas: \(i.cambiadas)")
+        exige(i.tocadas == [dos.nombre] && doc(dos.id) == cambiada, "pisó una que cambió mientras tanto: \(i.tocadas)")
         exige(i.otroMaterial == [digital.nombre] && i.fallos.count == 1 && i.fallos.first?.value == [sin.nombre], "las demás: \(i)")
         exige(i.excepciones == [tres.nombre] && m.siguen[tres.id] == false, "la del carrete: \(i.excepciones), sigue \(m.siguen[tres.id] ?? true)")
         exige(m.aviso == i.texto && !i.texto.contains("documento de edición"), "el aviso no es el informe, o habla del motor: \(m.aviso ?? "-")")
@@ -97,9 +97,9 @@ extension Guion {
         // Otra vez en las dos ya corregidas: salen bien, y no hay nada que guardar ni que deshacer.
         m.elegidas = [una.id, tres.id]
         m.corregirElegidasComoLaboratorio()
-        exige(await esperar(tope: 20) { m.tecnicoEnLote == nil } != nil, "el segundo lote no acabó")
-        exige(m.ultimoTecnicoEnLote.map { $0.corregidas.isEmpty && Set($0.bien) == [una.nombre, tres.nombre] } == true && doc(una.id) == copia
-              && doc(tres.id) == copia, "repetirlo no las deja como están: \(String(describing: m.ultimoTecnicoEnLote))")
+        exige(await esperar(tope: 20) { m.medidaEnLote == nil } != nil, "el segundo lote no acabó")
+        exige(m.ultimaMedidaEnLote.map { $0.cambiadas.isEmpty && Set($0.bien) == [una.nombre, tres.nombre] } == true && doc(una.id) == copia
+              && doc(tres.id) == copia, "repetirlo no las deja como están: \(String(describing: m.ultimaMedidaEnLote))")
         await cerrarAviso(m)
         exige(m.undoManager?.undoActionName == "Corregir como un laboratorio", "el paso del lote se llama \(m.undoManager?.undoActionName ?? "-")")
         m.undoManager?.undo()

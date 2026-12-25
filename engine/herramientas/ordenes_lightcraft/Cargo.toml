@@ -1,0 +1,16 @@
+# La lista de las órdenes del motor de Lightcraft en la rev que enlaza CedarLabs (`cedar_develop::LIGHTCRAFT_REV`), para el
+# inventario (`tests/inventario_lightcraft.rs`). Fuera del espacio de trabajo: `lightcraft-engine` es la app entera.
+#
+#   cargo run > ../../fixtures/ordenes_lightcraft.json
+#   cargo run -- locales > ../../fixtures/oraculo_locales.json   (sus ajustes de máscara de Lightroom, T071)
+[package]
+name = "ordenes_lightcraft"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+lightcraft-engine = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
+serde_json = "1"
+
+[workspace]

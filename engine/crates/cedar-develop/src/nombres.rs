@@ -169,7 +169,35 @@ pub fn file_name_for(n: &Naming, creator: Option<&str>, f: &Facts, seq: usize, f
         let (stem, _) = f.file_name.rsplit_once('.').unwrap_or((&f.file_name, ""));
         name = clean_name(stem);
     }
-    format!("{name}.{}", extension(format))
+    let ext = extension(format);
+    // Con sitio para el número que le pone el lote si ya está cogido (`-999999`).
+    format!("{}.{ext}", hasta(&name, NOMBRE_MAX - ext.len() - 1 - 7))
+}
+
+/// Lo que mide como mucho un nombre en el disco, en bytes.
+const NOMBRE_MAX: usize = 255;
+/// Lo que mide como mucho la subcarpeta entera: la ruta completa no puede pasar de 1.024 (T090).
+const SUBCARPETA_MAX: usize = 512;
+
+/// `s`, recortado si pasa de `n` bytes, sin partir una letra ni acabar en espacio.
+fn hasta(s: &str, n: usize) -> &str {
+    if s.len() <= n { s } else { s[..s.floor_char_boundary(n)].trim_end() }
+}
+
+/// La subcarpeta, con cada nivel de un largo que el disco admita, y los que quepan. Lightcraft sólo recorta los que llevan
+/// fichas.
+fn que_quepa(ruta: &str) -> String {
+    let mut sale = String::new();
+    for nivel in ruta.split('/').map(|n| hasta(n, NOMBRE_MAX)).filter(|n| !matches!(*n, "" | "." | "..")) {
+        if sale.len() + 1 + nivel.len() > SUBCARPETA_MAX {
+            break;
+        }
+        if !sale.is_empty() {
+            sale.push('/');
+        }
+        sale.push_str(nivel);
+    }
+    sale
 }
 
 /// Una subcarpeta que se queda dentro de la carpeta de destino (su `clean_subfolder`): `\`, `:` y NUL pasan a `_`, y los
@@ -183,7 +211,7 @@ pub fn clean_subfolder(s: &str) -> String {
 /// lote en ISO 8601 (`2026-12-18T14:10`), para `{date}` y `{hour}` a secas.
 pub fn subfolder_for(n: &Naming, creator: Option<&str>, f: &Facts, seq: usize, now: &str) -> String {
     if !n.subfolder.contains('{') {
-        return clean_subfolder(&n.subfolder);
+        return que_quepa(&clean_subfolder(&n.subfolder));
     }
     let input = f.input(creator);
     let seq = sequence_number(n.start_number, seq);
@@ -227,7 +255,7 @@ pub fn subfolder_for(n: &Naming, creator: Option<&str>, f: &Facts, seq: usize, n
         }
     }
     push_level(&mut path, &level, first_token);
-    path
+    que_quepa(&path)
 }
 
 /// Añade un nivel a la subcarpeta (su `push_level`): limpio, sin los puntos que ponga una ficha al principio (un punto

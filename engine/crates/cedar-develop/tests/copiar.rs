@@ -1,6 +1,7 @@
 //! I13.2, D3: copiar y pegar por secciones, con los grupos de Lightcraft (`SettingsGroup`, la lista de «Elegir ajustes
 //! para copiar» de Lightroom). Criterio escrito antes (`docs/ROADMAP.md`): con documentos y grupos al azar, lo de fuera
-//! de los grupos queda como estaba y lo de dentro como el copiado; la interpretación, sólo con «Conversión del negativo»
+//! de los grupos queda como estaba y lo de dentro como el copiado; la interpretación, sólo con «Conversión del negativo» y
+//! «Medida del escaneo» (T095), cada una lo suyo,
 //! y entre materiales iguales.
 
 use cedar_develop::copiar::{self, GRUPOS};
@@ -84,7 +85,7 @@ fn documento(
 }
 
 fn grupos(mascara: u32) -> Vec<SettingsGroup> {
-    SettingsGroup::ALL.iter().enumerate().filter(|(i, _)| mascara >> i & 1 == 1).map(|(_, g)| *g).collect()
+    GRUPOS.iter().enumerate().filter(|(i, _)| mascara >> i & 1 == 1).map(|(_, g)| g.group).collect()
 }
 
 fn ajustes(d: &Develop) -> serde_json::Map<String, Value> {
@@ -107,13 +108,47 @@ fn estrategia_documento() -> impl Strategy<Value = Develop> {
         .prop_map(|(m, c, p, bn, av, velo, asig, raros, sc)| documento(m, &c, p, bn, av, velo, asig, raros, sc))
 }
 
+/// Los tres grupos que son de la interpretación: los dos de la lista y el que eran antes de la 0.24 (el de las recetas viejas).
+fn del_negativo(g: SettingsGroup) -> bool {
+    matches!(g, SettingsGroup::ConvertNegative | SettingsGroup::NegativeMeasurement | SettingsGroup::Negative)
+}
+
+/// La interpretación que ha de quedar al pegar, escrita aparte del motor: por el JSON, campo a campo. De la medida son las tres
+/// claves de Lightcraft y el velo de la diapositiva; del perfil asignado, la de la foto; de la conversión, todo lo demás.
+fn interpretacion_esperada(dst: &Develop, src: &Develop, conversion: bool, medida: bool) -> Value {
+    let (mut d, s) =
+        (serde_json::to_value(&dst.interpretation).unwrap(), serde_json::to_value(&src.interpretation).unwrap());
+    if d["material"] != s["material"] {
+        return d;
+    }
+    // Un campo que el JSON omite (sin medir, por ejemplo) también se copia: quitándolo.
+    let copiar = |d: &mut Value, s: &Value, k: &str| match s.get(k) {
+        Some(v) => d[k] = v.clone(),
+        None => drop(d.as_object_mut().unwrap().remove(k)),
+    };
+    if medida {
+        copiar(&mut d, &s, "slide");
+    }
+    if let (Some(a), Some(b)) = (d.get("negative").cloned(), s.get("negative")) {
+        let claves: std::collections::BTreeSet<&String> =
+            a.as_object().unwrap().keys().chain(b.as_object().unwrap().keys()).collect();
+        for k in claves {
+            let de_la_medida = ["measured", "measure_neutral", "measure_border"].contains(&k.as_str());
+            if if de_la_medida { medida } else { conversion } {
+                copiar(&mut d["negative"], b, k);
+            }
+        }
+    }
+    d
+}
+
 proptest! {
     // Sin fichero de regresiones (en un test de integración proptest avisa en cada ejecución de que no encuentra lib.rs):
     // un caso que encuentre se copia como test fijo.
     #![proptest_config(ProptestConfig { cases: 512, failure_persistence: None, ..ProptestConfig::default() })]
 
     /// D3: lo de fuera de los grupos queda como estaba en la foto; lo de dentro, como en la copiada; la interpretación,
-    /// la de la copiada (con el perfil asignado de la foto) sólo con «Conversión del negativo» y el mismo material; y
+    /// la de la copiada (con el perfil asignado de la foto) sólo con el mismo material y, de ella, lo de cada grupo marcado; y
     /// pegar dos veces es pegar una.
     #[test]
     fn d3_pegar_cambia_solo_los_grupos_elegidos(
@@ -124,26 +159,29 @@ proptest! {
         let g = grupos(mascara);
         let p = copiar::paste(&destino, &origen, &g).unwrap();
         p.develop.validate().unwrap();
-        let conversion = g.contains(&SettingsGroup::Negative);
+        let (conversion, medida) =
+            (g.contains(&SettingsGroup::ConvertNegative), g.contains(&SettingsGroup::NegativeMeasurement));
         let mismo = origen.interpretation.material == destino.interpretation.material;
-        prop_assert_eq!(p.conversion_skipped, conversion && !mismo);
+        prop_assert_eq!(p.conversion_skipped, (conversion || medida) && !mismo);
         let (a, b, o) = (ajustes(&origen), ajustes(&destino), ajustes(&p.develop));
         let claves: std::collections::BTreeSet<&String> = b.keys().chain(o.keys()).chain(a.keys()).collect();
         for k in claves {
-            let dentro = g.iter().any(|x| *x != SettingsGroup::Negative && x.keys().contains(&k.as_str()));
+            let dentro = g.iter().any(|x| !del_negativo(*x) && x.keys().contains(&k.as_str()));
             let esperado = if dentro { a.get(k) } else { b.get(k) };
             prop_assert_eq!(o.get(k), esperado, "«{}» ({})", k, if dentro { "dentro" } else { "fuera" });
         }
-        let interpretacion = if conversion && mismo {
-            Interpretation { assign: destino.interpretation.assign, ..origen.interpretation.clone() }
-        } else {
-            destino.interpretation.clone()
-        };
-        prop_assert_eq!(&p.develop.interpretation, &interpretacion);
+        let interpretacion = interpretacion_esperada(&destino, &origen, conversion, medida);
+        prop_assert_eq!(&serde_json::to_value(&p.develop.interpretation).unwrap(), &interpretacion);
+        // El grupo de antes de la 0.24, el de las recetas ya guardadas, es los dos a la vez.
+        let vieja: Vec<SettingsGroup> =
+            g.iter().copied().filter(|x| !del_negativo(*x)).chain([SettingsGroup::Negative]).collect();
+        let dos = [SettingsGroup::ConvertNegative, SettingsGroup::NegativeMeasurement];
+        let nueva: Vec<SettingsGroup> = g.iter().copied().filter(|x| !del_negativo(*x)).chain(dos).collect();
+        prop_assert_eq!(copiar::paste(&destino, &origen, &vieja).unwrap(), copiar::paste(&destino, &origen, &nueva).unwrap());
         prop_assert_eq!(&copiar::paste(&p.develop, &origen, &g).unwrap().develop, &p.develop);
         // Diferencial contra el pegar de Lightcraft (`extract_groups` y `merged`). Diferencias aprobadas, escritas antes de
         // comparar: `hdr` y `profile.camera_local_tone` (los dos campos que su JSON omite por defecto); nada más.
-        let revelado: Vec<SettingsGroup> = g.iter().copied().filter(|x| *x != SettingsGroup::Negative).collect();
+        let revelado: Vec<SettingsGroup> = g.iter().copied().filter(|x| !del_negativo(*x)).collect();
         let mut lc = destino.develop.merged(&extract_groups(&origen.develop, &revelado)).unwrap();
         lc.hdr = p.develop.develop.hdr;
         lc.profile.camera_local_tone = p.develop.develop.profile.camera_local_tone;
@@ -152,19 +190,24 @@ proptest! {
 }
 
 /// Los grupos en español: todos los de Lightcraft, en su orden, con un nombre cada uno y sin repetir, y por defecto los
-/// suyos (sin recorte, máscaras, eliminar, ojos rojos ni desenfoque de lente).
+/// suyos (sin recorte, máscaras, eliminar, ojos rojos ni desenfoque de lente) menos la medida del escaneo: cada foto, la suya.
 #[test]
 fn d3_los_grupos_son_los_de_lightcraft_en_español() {
-    assert_eq!(GRUPOS.iter().map(|g| g.group).collect::<Vec<_>>(), SettingsGroup::ALL.to_vec());
+    let nuestros: Vec<_> = GRUPOS.iter().map(|g| g.group).collect();
+    assert_eq!(nuestros, SettingsGroup::ALL.to_vec());
     let nombres: std::collections::BTreeSet<_> = GRUPOS.iter().map(|g| g.nombre).collect();
     assert_eq!(nombres.len(), GRUPOS.len(), "nombres repetidos");
     // «Color» se escribe igual en los dos idiomas; los demás, no.
     let sin_traducir: Vec<_> =
         GRUPOS.iter().filter(|g| g.nombre.is_empty() || g.nombre == g.group.label()).map(|g| g.nombre).collect();
     assert_eq!(sin_traducir, ["Color"], "algún grupo sin traducir");
-    assert_eq!(copiar::por_defecto(), SettingsGroup::default_copy());
-    let neg = GRUPOS.iter().find(|g| g.group == SettingsGroup::Negative).unwrap();
-    assert_eq!(neg.nombre, "Conversión del negativo");
+    let suyos = SettingsGroup::default_copy();
+    assert!(suyos.contains(&SettingsGroup::NegativeMeasurement), "allí sí se marca");
+    let sin_medida: Vec<_> = suyos.into_iter().filter(|g| *g != SettingsGroup::NegativeMeasurement).collect();
+    assert_eq!(copiar::por_defecto(), sin_medida);
+    let nombre = |g: SettingsGroup| GRUPOS.iter().find(|x| x.group == g).unwrap().nombre;
+    assert_eq!(nombre(SettingsGroup::ConvertNegative), "Conversión del negativo");
+    assert_eq!(nombre(SettingsGroup::NegativeMeasurement), "Medida del escaneo");
 }
 
 /// Un caso fijo de la conversión: de un negativo medido y en avanzado a otro negativo, con el grupo, viaja la conversión
@@ -192,6 +235,50 @@ fn d3_la_conversion_viaja_sólo_entre_negativos() {
     assert_eq!(p.develop.get("light.exposure").unwrap(), 1.0);
 }
 
+/// T095: la conversión sin la medida del escaneo. De un negativo medido a otro medido, con «Conversión del negativo» viajan la
+/// base elegida y los ajustes, y la foto conserva su medida; con «Medida del escaneo», al revés; en una diapositiva la medida es
+/// el velo, y la conversión no la toca. Entre materiales distintos no viaja ninguna, y se dice.
+#[test]
+fn t095_la_conversion_viaja_sin_la_medida_del_escaneo() {
+    let medido = |base: f64, exposicion: f64| {
+        let mut i = documento(1, &[], 0, false, false, 0.0, false, 0, 0).interpretation;
+        let n = i.negative.as_mut().unwrap();
+        n.exposure = exposicion;
+        n.base = Some([base; 3]);
+        // con qué se midió: también es de la medida
+        (n.measure_neutral, n.measure_border) = (exposicion == 0.0, base / 4.0);
+        n.measured = Some(lightcraft_develop::NegativeMeasurement {
+            base: [base; 3],
+            black: [base * 0.9; 3],
+            white: [base * 0.1; 3],
+            balance: [1.0; 3],
+        });
+        documento(1, &[], 0, false, false, 0.0, false, 0, 0).with_interpretation(i).unwrap()
+    };
+    let (origen, destino) = (medido(0.8, 1.5), medido(0.6, 0.0));
+    let negativo = |d: &Develop| d.interpretation.negative.clone().unwrap();
+    let (o, d) = (negativo(&origen), negativo(&destino));
+    let p = copiar::paste(&destino, &origen, &[SettingsGroup::ConvertNegative]).unwrap();
+    assert!(!p.conversion_skipped);
+    let n = negativo(&p.develop);
+    let medida = |n: &lightcraft_develop::Negative| (n.measured, n.measure_neutral, n.measure_border);
+    assert_eq!((n.exposure, n.base, medida(&n)), (1.5, o.base, medida(&d)), "la conversión se llevó la medida");
+    let n = negativo(&copiar::paste(&destino, &origen, &[SettingsGroup::NegativeMeasurement]).unwrap().develop);
+    assert_eq!((n.exposure, n.base, medida(&n)), (0.0, d.base, medida(&o)), "la medida se llevó la conversión");
+    let (velada, limpia) =
+        (documento(2, &[], 0, false, false, 1.0, false, 0, 0), documento(2, &[], 0, false, false, 0.1, false, 0, 0));
+    let slide = |g| copiar::paste(&limpia, &velada, &[g]).unwrap().develop.interpretation.slide;
+    assert_eq!(slide(SettingsGroup::ConvertNegative), limpia.interpretation.slide);
+    assert_eq!(slide(SettingsGroup::NegativeMeasurement), velada.interpretation.slide);
+    for g in [SettingsGroup::ConvertNegative, SettingsGroup::NegativeMeasurement] {
+        let p = copiar::paste(&velada, &origen, &[g]).unwrap();
+        assert!(p.conversion_skipped && p.develop.interpretation == velada.interpretation, "{g:?}");
+        let mitad = |c| copiar::paste_at(&destino, &origen, &[g], c).unwrap().develop.interpretation;
+        assert_eq!(mitad(49.0), destino.interpretation, "{g:?} antes de la mitad");
+        assert_eq!(mitad(50.0), copiar::paste(&destino, &origen, &[g]).unwrap().develop.interpretation, "{g:?}");
+    }
+}
+
 /// Los dos campos que el pegar de Lightcraft no devolvía (`hdr` y `profile.camera_local_tone`, medido el 17-dic con el
 /// test de propiedades): con su grupo, se pegan como en la copiada aunque allí estén por defecto.
 #[test]
@@ -214,7 +301,7 @@ fn d3_lo_que_el_json_omite_por_defecto_también_se_pega() {
 
 /// Los grupos de una receta (al menos uno; sin la conversión del negativo, que tiene su propio test).
 fn grupos_receta(mascara: u32) -> Vec<SettingsGroup> {
-    let g: Vec<SettingsGroup> = grupos(mascara).into_iter().filter(|g| *g != SettingsGroup::Negative).collect();
+    let g: Vec<SettingsGroup> = grupos(mascara).into_iter().filter(|g| !del_negativo(*g)).collect();
     if g.is_empty() { vec![SettingsGroup::Light] } else { g }
 }
 
@@ -273,7 +360,8 @@ proptest! {
 
 /// El diferencial contra Lightcraft: 2.000 casos de una muestra fija (documentos, grupos y cantidades al azar con la
 /// semilla de proptest), cada diferencia en una de las tres clases de DT043 o el test falla. Los recuentos van exactos:
-/// si la muestra o Lightcraft cambian, el test lo dice.
+/// si la muestra o Lightcraft cambian, el test lo dice. (Con la 0.24 cambió la muestra: hay once controles más de los que sortear;
+/// sorteando sólo entre los 148 de antes salían los mismos recuentos que con `8bafed2`: 1144 y [265, 222, 563].)
 #[test]
 fn x9_en_medio_es_la_cantidad_de_lightcraft() {
     use proptest::strategy::ValueTree;
@@ -335,7 +423,7 @@ fn x9_en_medio_es_la_cantidad_de_lightcraft() {
     );
     assert_eq!(
         (iguales, por_clase),
-        (1144, [265, 222, 563]),
+        (1142, [237, 222, 563]),
         "recuentos (casos iguales, y diferencias de hdr, tono local, máscaras)"
     );
 }

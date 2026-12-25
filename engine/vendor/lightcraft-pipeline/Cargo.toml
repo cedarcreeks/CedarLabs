@@ -1,0 +1,30 @@
+# Copia de `crates/pipeline` de Lightcraft en la rev fijada (3fce8cc3), con los cambios de CedarLabs que dice ORIGEN.md. Su
+# Cargo.toml original es `Cargo.toml.original`: aquí, las dependencias del workspace de Lightcraft, resueltas a sus valores
+# (las suyas y las de craft-libs, por git en las mismas revs; las de fuera, con la versión de su workspace). Sin sus tests ni
+# ejemplos, que necesitan crates de desarrollo de su workspace.
+[package]
+name = "lightcraft-pipeline"
+version = "0.24.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "LightCraft develop pipeline: scene-referred, float, resolution independent (CPU reference) (L2)"
+publish = false
+
+[dependencies]
+craft-cms-profile = { package = "craft-cms", git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
+craft-color = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
+craft-color-transform = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
+craft-develop = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
+craft-develop-model = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
+craft-geom = { package = "craft-crop-geom", git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
+lightcraft-geom = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
+lightcraft-color = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
+lightcraft-raster = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
+lightcraft-develop = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
+lightcraft-film = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
+lightcraft-raw = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
+lightcraft-inpaint = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
+miniz_oxide = "0.9"
+sha2 = "0.11"
+rayon = "1"
+serde = { version = "1", features = ["derive", "rc"] }

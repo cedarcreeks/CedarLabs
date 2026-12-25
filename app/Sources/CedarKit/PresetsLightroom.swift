@@ -50,12 +50,19 @@ public struct CarpetaPresets: Sendable {
         let grupo: String?
         let ajustes: String
         let perdido: [String]
+        let deMascara: Bool
     }
 
     private static func leer(_ f: URL) throws -> Leido {
         var j: UnsafeMutablePointer<CChar>? = nil
         try llamar { cedar_develop_lightroom_read(f.path, &j, $0) }
         return try decodificar(Leido.self, tomar(j))
+    }
+
+    /// Por qué no entra un fichero. El motor abre lo que no entiende con «no se pudo decodificar la imagen», y un preset no lo es.
+    private static func dicho(_ e: any Error) -> String {
+        let s = "\(e)", imagen = "no se pudo decodificar la imagen: "
+        return s.hasPrefix(imagen) ? String(s.dropFirst(imagen.count)) : s
     }
 
     /// Un nombre de grupo o de preset como nombre de fichero: sin barras, sin punto delante (sería oculto, o «..») y corto.
@@ -79,11 +86,16 @@ public struct CarpetaPresets: Sendable {
         for f in Self.dentro(url) {
             do {
                 let l = try Self.leer(f)
+                // Puesto a mano en la carpeta: no es de revelado, y callarlo sería perderlo.
+                if l.deMascara {
+                    fallos.append("«\(f.lastPathComponent)» lleva ajustes de máscara: entra con «Importar presets…»")
+                    continue
+                }
                 let ruta = f.standardizedFileURL.path
                 let carpeta = f.deletingLastPathComponent().standardizedFileURL.path + "/" == base ? Self.sinGrupo : f.deletingLastPathComponent().lastPathComponent
                 out.append(PresetLightroom(id: "lr:" + (ruta.hasPrefix(base) ? String(ruta.dropFirst(base.count)) : ruta), nombre: l.nombre,
                                            grupo: l.grupo ?? carpeta, ajustes: l.ajustes, perdido: l.perdido))
-            } catch { fallos.append("\(error)") }
+            } catch { fallos.append(Self.dicho(error)) }
         }
         out.sort { a, b in
             let g = a.grupo.localizedStandardCompare(b.grupo)
@@ -99,7 +111,16 @@ public struct CarpetaPresets: Sendable {
         /// Lo que no se trajo de cada preset, por su nombre.
         public var perdido: [String: [String]] = [:]
         public var fallos: [String] = []
+        /// Los que son de una máscara y no de la foto (DT144): no van a la carpeta, sino a la biblioteca.
+        public var deMascara: [DeMascara] = []
         public init() {}
+    }
+
+    /// Unos ajustes de máscara leídos de un fichero, con los nombres del motor, y la carpeta en que saldrán.
+    public struct DeMascara: Equatable, Sendable {
+        public let nombre: String
+        public let carpeta: String
+        public let ajustes: [String: Double]
     }
 
     /// Importa ficheros y carpetas enteras: cada preset se lee y, si se entiende, se copia a la carpeta de su grupo (el suyo,
@@ -119,12 +140,17 @@ public struct CarpetaPresets: Sendable {
             do {
                 let l = try Self.leer(f)
                 let grupo = l.grupo ?? carpeta ?? Self.sinGrupo
+                if l.deMascara {
+                    r.deMascara.append(DeMascara(nombre: l.nombre, carpeta: grupo, ajustes: try decodificar([String: Double].self, l.ajustes)))
+                    if !l.perdido.isEmpty { r.perdido[l.nombre] = l.perdido }
+                    continue
+                }
                 let foto = Self.fotos.contains(f.pathExtension.lowercased())
                 let datos = foto ? Data(try PresetEscrito.de(.ajustes(l.ajustes), nombre: l.nombre, grupo: grupo).xmp.utf8) : try Data(contentsOf: f)
                 let guardado = try guardar(datos, nombre: l.nombre, grupo: grupo, ext: foto ? "xmp" : f.pathExtension.lowercased())
                 if guardado { r.nuevos.append(l.nombre) } else { r.yaEstaban.append(l.nombre) }
                 if !l.perdido.isEmpty { r.perdido[l.nombre] = l.perdido }
-            } catch { r.fallos.append("\(error)") }
+            } catch { r.fallos.append(Self.dicho(error)) }
         }
         return r
     }

@@ -48,8 +48,8 @@ extension Guion {
     /// Doble clic en el visor con la herramienta de enderezar: «Auto». El documento tiene que ser el que da el motor aparte
     /// con el mismo documento de partida, y su ángulo, el −3,25° del oráculo de Lightcraft para la p3.
     private func autoConDobleClicG4(_ m: Modelo) async -> Int {
-        guard let s = m.sesionMotor, let r = m.revelado, let l = lienzo() else {
-            exige(false, "G4 auto: sin sesión, revelado o lienzo")
+        guard let s = m.sesionMotor, let r = m.revelado else {
+            exige(false, "G4 auto: sin sesión o revelado")
             return 0
         }
         let esperado = try? s.autoEnderezar(r)
@@ -59,9 +59,14 @@ extension Guion {
         // Y la capa del recorte en el lienzo: SwiftUI la pone en su siguiente pasada, y un clic antes va al visor sin herramienta
         // (20-dic, tras reiniciar el Mac: tres pasadas seguidas así; antes llegaba a tiempo).
         let lista = await esperar(tope: 5) {
-            m.vistaRecorte != nil && Guion.formaG4(m.editada) == Guion.formaG4Entera(m) && l.recorte != nil
+            m.vistaRecorte != nil && Guion.formaG4(m.editada) == Guion.formaG4Entera(m) && self.lienzo()?.recorte != nil
         } != nil
-        exige(lista, "G4: antes del doble clic, la vista sin recortar no llegó (vista del recorte \(m.vistaRecorte != nil), forma \(Guion.formaG4(m.editada)) frente a \(Guion.formaG4Entera(m)), capa en el lienzo \(l.recorte != nil), app activa \(NSApp.isActive), ventana a la vista \(l.window?.occlusionState.contains(.visible) ?? false))")
+        // El lienzo de ahora: al cambiar de foto SwiftUI lo hace de nuevo, y el de antes de esperar puede ser ya otro (23-dic).
+        guard let l = lienzo() else {
+            exige(false, "G4 auto: sin lienzo")
+            return 0
+        }
+        exige(lista, "G4: antes del doble clic, la vista sin recortar no llegó (vista del recorte \(m.vistaRecorte != nil), forma \(Guion.formaG4(m.editada)) frente a \(Guion.formaG4Entera(m)), capa en el lienzo \(l.recorte != nil), app activa \(NSApp.isActive), ventana a la vista \(l.window?.occlusionState.contains(.visible) ?? false), encima: \(l.window.map { VigiaVentana.encima(de: $0) } ?? "-"))")
         let capa = l.recorte != nil
         if let e = dobleClicEnVisor(CGPoint(x: l.bounds.midX, y: l.bounds.midY)) {
             exige(false, "G4 auto: \(e)")

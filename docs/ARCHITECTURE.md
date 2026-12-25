@@ -24,7 +24,7 @@ Orden de 0.1, de los trece pasos de §8.3 los que existen ya:
 
 | paso de §8.3 | nodo | qué hace |
 |---|---|---|
-| 1 decodificación | `decode` | TIFF 8/16, JPEG, PNG por la firma; alfa descartado y dicho |
+| 1 decodificación | `decode` | TIFF 8/16, JPEG, PNG por la firma; alfa descartado y dicho. El RAW de una cámara lo lee antes `cedar_develop::raw` (DT091) |
 | 2 validación de metadatos | `decode` | dimensiones, canales, búfer; orientación TIFF avisada |
 | 3 espacio de color | `decode` (`icc`) | perfil incrustado (matriz/TRC o gris/TRC) o sRGB **asignado** y dicho (DT004) |
 | 5 linealización | `tone_lut` | con la curva del propio perfil, nunca suponiendo lineal |

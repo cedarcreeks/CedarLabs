@@ -30,6 +30,30 @@ extension Guion {
             exige(abs(sv.magnification - esperado) < 0.001 && avisos == [sv.magnification],
                   "\(zoom) pedido sin tamaño: aumento \(sv.magnification), esperado \(esperado), avisos \(avisos)")
         }
+        ajusteExacto()
+    }
+
+    /// Ajustar enseña la foto entera, tocando dos bordes y con su forma, mida lo que mida (`magnify(toFit:)` redondea a enteros lo que
+    /// se ve: una foto de 240 píxeles salía un 0,8 % más ancha de la cuenta, estirada y con el borde derecho bajo el inspector).
+    func ajusteExacto() {
+        var mal: [String] = []
+        for k in 0..<200 {
+            let sv = ScrollVisor(), doc = LienzoVisor()
+            sv.contentView = ClipCentrado()
+            (sv.allowsMagnification, sv.minMagnification, sv.maxMagnification) = (true, 0.02, 16)
+            let foto = k == 0 ? NSSize(width: 120, height: 80) : NSSize(width: .random(in: 60...4000), height: .random(in: 60...4000))
+            sv.setFrameSize(k == 0 ? NSSize(width: 1026, height: 806) : NSSize(width: .random(in: 300...1600), height: .random(in: 300...1200)))
+            doc.setFrameSize(foto)
+            sv.documentView = doc
+            sv.layoutSubtreeIfNeeded()
+            sv.aplicar(.ajustar) { _ in }
+            let f = doc.convert(doc.bounds, to: sv).size, clip = sv.contentView.frame.size
+            let toca = abs(f.width - clip.width) < 0.01 || abs(f.height - clip.height) < 0.01 || sv.magnification == sv.maxMagnification
+            if f.width > clip.width + 0.01 || f.height > clip.height + 0.01 || !toca || abs(f.width / f.height * foto.height / foto.width - 1) > 1e-6 {
+                mal.append("\(foto) en \(clip): \(f)")
+            }
+        }
+        exige(mal.isEmpty, "ajustar no enseña la foto entera y con su forma en \(mal.count) de 200: \(mal.first ?? "")")
     }
 
 

@@ -9,6 +9,7 @@ RAIZ="$(cd "$(dirname "$0")/.." && pwd)"
 DESTINO="${CEDAR_DESTINO:-/Applications}"
 FINAL="$DESTINO/CedarLabs.app"
 ANTES="$RAIZ/build/anterior.noindex/CedarLabs.app"
+BIBLIOTECAS="${CEDAR_BIBLIOTECAS:-$HOME/Library/Application Support/CedarLabs}"
 decir() { echo "instalar_app: $*"; }
 fallo() { echo "instalar_app: $*" >&2; exit 1; }
 commit_de() { plutil -extract CedarCommit raw "$1/Contents/Info.plist" 2>/dev/null || echo "sin commit"; }
@@ -23,6 +24,9 @@ if [ "${1:-}" = "--revert" ]; then
         ditto "$ANTES" "$FINAL"
         rm -rf "$ANTES"
         decir "vuelve la de antes ($(commit_de "$FINAL"))"
+        # Una app anterior no abre una biblioteca que la nueva ya cambió de esquema, y lo dice; la copia es de antes del cambio.
+        COPIA="$(find "$BIBLIOTECAS" -maxdepth 1 -name '*.esquema-*.sqlite' -print 2>/dev/null | sort -V | tail -1 || true)"
+        [ -z "$COPIA" ] || decir "si dice que la biblioteca es más nueva, la de antes del cambio está en $COPIA"
     else
         rm -rf "$FINAL"
         decir "quitada de $DESTINO (no había otra antes)"

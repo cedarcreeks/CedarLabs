@@ -1,7 +1,16 @@
 diff -ruN a/src/ctx.rs b/src/ctx.rs
---- a/src/ctx.rs	2026-12-20 22:08:43
-+++ b/src/ctx.rs	2026-12-20 22:08:43
-@@ -81,6 +81,7 @@
+--- a/src/ctx.rs
++++ b/src/ctx.rs
+@@ -41,7 +41,7 @@
+     Module {
+         src: include_str!("wgsl/gauss.wgsl"),
+         bindings: &[("src", false, "f32"), ("taps", false, "f32"), ("dst", true, "f32")],
+-        entries: &["gauss_h", "gauss_v"],
++        entries: &["gauss_h", "gauss_v", "gauss_h3", "gauss_v3"],
+     },
+     Module {
+         src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/resize.wgsl")),
+@@ -86,6 +86,7 @@
              "nrcj_links",
              "nrcj_dh",
              "nrcj_dv",
@@ -9,24 +18,31 @@ diff -ruN a/src/ctx.rs b/src/ctx.rs
              "nrcj_recon",
          ],
      },
+@@ -111,7 +112,7 @@
+     Module {
+         src: include_str!("wgsl/mask.wgsl"),
+         bindings: &[("img", false, "f32"), ("log_l", false, "f32"), ("aux", false, "f32"), ("c", true, "f32"), ("alpha", true, "f32")],
+-        entries: &["shape", "shape_pressure", "combine", "finalize"],
++        entries: &["shape", "shape_pressure", "select_lab", "combine", "finalize"],
+     },
+     Module {
+         src: include_str!("wgsl/present.wgsl"),
 diff -ruN a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs	2026-12-20 22:08:43
-+++ b/src/lib.rs	2026-12-20 22:08:43
-@@ -51,7 +51,7 @@
- mod vram;
- 
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -53,7 +53,7 @@
  #[cfg(not(target_arch = "wasm32"))]
--pub use render::{DisplayFrame, GpuStages, Output};
-+pub use render::{DisplayFrame, GpuStages, NOISE_MODELS_COMPUTED, NRCJ_FUSED, Output};
+ use render::Presentation;
+ #[cfg(not(target_arch = "wasm32"))]
+-pub use render::{DisplayCorrection, DisplayFrame, GpuStages, Output};
++pub use render::{DisplayCorrection, DisplayFrame, GpuStages, KEEP_PAINTED, NOISE_MODELS_COMPUTED, NRCJ_FUSED, Output, STROKES_PAINTED};
  /// The wgpu the renderer is built on (the same crate eframe uses: hosts hand over its device).
  #[cfg(not(target_arch = "wasm32"))]
  pub use wgpu;
-@@ -653,6 +653,27 @@
-         let _ = (src, info, s, req, stages);
-         Err(Fallback::NotTried)
+@@ -800,6 +800,27 @@
      }
-+}
-+
+ }
+ 
 +/// CedarLabs (T038): compute now, on the calling thread (the CPU only), the whole-frame noise models
 +/// ([`lightcraft_pipeline::colour_noise`], [`lightcraft_pipeline::black_noise`]) that [`try_render`] of the same arguments
 +/// will need, and keep them in `stages` where that render takes them instead of computing them: the same functions on the
@@ -46,20 +62,90 @@ diff -ruN a/src/lib.rs b/src/lib.rs
 +    let black = lightcraft_pipeline::black_noise(src, info, &plan);
 +    ext.set_prewarmed(src, plan.noise_key, colour, black);
 +    true
- }
- 
++}
++
  /// [`render`] for the window: when the device is the window's ([`adopt_window_device`]) and the
+ /// render allows it, the result stays on the device as a texture to draw ([`Output::Display`]);
+ /// otherwise pixels as from [`render`]. `None`: render on the CPU instead.
+@@ -932,6 +953,13 @@
+             return Err(Fallback::NotTried);
+         }
+         let s = &*lightcraft_pipeline::settings_for(s, req);
++        // CedarLabs (T073): as in 8bafed2, a photo of an earlier process with a content-aware Fill is rendered by the CPU, whole:
++        // sent here, the rounding of every other stage changes with it
++        if s.process.process() < lightcraft_pipeline::REVISED_V18
++            && s.spots.iter().any(|sp| sp.mode == lightcraft_develop::SpotMode::Fill)
++        {
++            return Err(Fallback::NotTried);
++        }
+         // in flight until this returns; not tried once the process is ending (issue #620)
+         let _work = exit::enter().ok_or(Fallback::NotTried)?;
+         let gpu = device().ok_or(Fallback::NotTried)?;
+diff -ruN a/src/params.rs b/src/params.rs
+--- a/src/params.rs
++++ b/src/params.rs
+@@ -66,6 +66,11 @@
+     ("MIX_LUM", 8),
+     ("NPC", 1),
+     ("PC", 8 * POINT_WORDS),
++    // CedarLabs (T081): the pass that writes the samples' input, where its blur is in `masks`, and each sample's
++    // `colorops::own_tolerance`
++    ("PROBE", 1),
++    ("SOFT_OFF", 1),
++    ("SOFT_TOL", 8),
+     ("BW", 1),
+     ("BW_MIX", 8),
+     ("GRADING", 1),
+@@ -467,6 +472,7 @@
+     p.u("NPC", ops.points.len().min(8) as u32);
+     let pc: Vec<f32> = ops.points.iter().take(8).flat_map(|k| k.words()).collect();
+     p.fs("PC", &pc);
++    p.fs("SOFT_TOL", &ops.points.iter().take(8).map(lightcraft_pipeline::colorops::own_tolerance).collect::<Vec<f32>>());
+     p.b("BW", ops.bw.is_some());
+     p.fs("BW_MIX", &ops.bw.unwrap_or([0.0; 8]));
+     if let Some((wheels, blending, balance)) = &ops.grading {
 diff -ruN a/src/render.rs b/src/render.rs
---- a/src/render.rs	2026-12-20 22:08:43
-+++ b/src/render.rs	2026-12-20 22:08:43
-@@ -24,8 +24,29 @@
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -27,8 +27,60 @@
      entries: Mutex<Vec<Entry>>,
      /// The uploaded source (a view renders one photo at several sizes).
      source: Mutex<Option<(Weak<Rgb32f>, Arc<Buf>)>>,
 +    /// CedarLabs (T038): the noise models of a render to come, computed ahead of it by [`crate::prewarm_noise`].
 +    prewarmed: Mutex<Option<Prewarmed>>,
++    /// CedarLabs (T071): what the brushes of a view painted, the least recently used first.
++    painted: Mutex<Vec<Painted>>,
  }
  
++/// CedarLabs (T071): the coverage of a brush component's first strokes (before its invert) at one output, kept between
++/// renders. Without Auto Mask it depends on the strokes, the frame and the size alone, so a slider that moves with the mask
++/// still takes it as it is, and painting goes on from all the strokes but the one being drawn.
++#[derive(Clone)]
++struct Painted {
++    src: Weak<Rgb32f>,
++    geo: u64,
++    on_photo: bool,
++    /// The mask and the component that painted it (any brush with these strokes may take it).
++    by: (u32, usize),
++    strokes: Vec<lightcraft_develop::BrushStroke>,
++    /// Their dabs at this size, and their work (see [`MAX_BRUSH_WORK`]).
++    dabs: usize,
++    work: f64,
++    /// Rasterized on the CPU (see [`paint`]): so is any brush that goes on from it.
++    cpu: bool,
++    plane: Arc<Buf>,
++}
++
++/// CedarLabs (T071): most device bytes a view keeps in painted planes (three of a 5K window).
++const PAINTED_BYTES: usize = 256 << 20;
++
++/// CedarLabs (T071): whether brushes take what is kept of them (on) or are painted whole in every render (off): the same
++/// bits; the switch is for its test and its bench.
++pub static KEEP_PAINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
++
++/// CedarLabs (T071): how many strokes the renders have rasterized: its test reads it.
++pub static STROKES_PAINTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
 +/// CedarLabs (T038): the whole-frame noise models ([`lightcraft_pipeline::colour_noise`] and
 +/// [`lightcraft_pipeline::black_noise`]) of one source and `Plan::noise_key`, computed ahead of the render that needs them
 +/// (the first draft of a slider drag at a size of its own) by the same functions on the same plan: the render takes them
@@ -82,7 +168,46 @@ diff -ruN a/src/render.rs b/src/render.rs
  const CAPACITY: usize = 2;
  
  #[derive(Clone)]
-@@ -82,6 +103,32 @@
+@@ -73,8 +125,38 @@
+         while v.len() > CAPACITY {
+             v.remove(0);
+         }
++        let mut painted = self.painted.lock().unwrap_or_else(|e| e.into_inner());
++        painted.retain(|p| v.iter().any(|e| e.geo == p.geo && Weak::ptr_eq(&e.src, &p.src)));
+     }
+ 
++    /// CedarLabs (T071): the longest start of `strokes` whose coverage is kept for this view.
++    fn painted(&self, src: &Arc<Rgb32f>, geo: u64, on_photo: bool, strokes: &[lightcraft_develop::BrushStroke]) -> Option<Painted> {
++        let mut v = self.painted.lock().unwrap_or_else(|e| e.into_inner());
++        let hit = |p: &Painted| p.geo == geo && p.on_photo == on_photo && std::ptr::eq(p.src.as_ptr(), Arc::as_ptr(src)) && strokes.starts_with(&p.strokes);
++        let i = (0..v.len()).filter(|&i| hit(&v[i])).max_by_key(|&i| v[i].strokes.len())?;
++        let p = v.remove(i);
++        v.push(p.clone());
++        Some(p)
++    }
++
++    /// CedarLabs (T071): keep `p`: of each brush and size, the last two it used (all its strokes, and all but the one being
++    /// drawn), and of every brush, up to [`PAINTED_BYTES`].
++    fn keep_painted(&self, p: Painted) {
++        let mut v = self.painted.lock().unwrap_or_else(|e| e.into_inner());
++        let same = |a: &Painted, b: &Painted| a.by == b.by && a.geo == b.geo && a.on_photo == b.on_photo && Weak::ptr_eq(&a.src, &b.src);
++        if v.iter().filter(|o| same(o, &p)).count() > 1
++            && let Some(i) = v.iter().position(|o| same(o, &p))
++        {
++            v.remove(i);
++        }
++        v.push(p);
++        while v.iter().map(|p| p.plane.len * 4).sum::<usize>() > PAINTED_BYTES {
++            // first the start of a brush that is kept longer too: only painting on it needs it
++            let i = (0..v.len()).find(|&i| v.iter().any(|o| same(o, &v[i]) && o.strokes.len() > v[i].strokes.len()));
++            v.remove(i.unwrap_or(0));
++        }
++    }
++
+     fn source(&self, src: &Arc<Rgb32f>, upload: impl FnOnce() -> Buf) -> Arc<Buf> {
+         let mut g = self.source.lock().unwrap_or_else(|e| e.into_inner());
+         match &*g {
+@@ -88,6 +170,32 @@
          }
      }
  
@@ -115,7 +240,63 @@ diff -ruN a/src/render.rs b/src/render.rs
      fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
          let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
          g.retain(|e| e.src.strong_count() > 0); // entries of a freed source can never hit
-@@ -826,10 +873,28 @@
+@@ -96,6 +204,7 @@
+             *s = None; // free the dead source's device upload
+         }
+         drop(s);
++        self.painted.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.src.strong_count() > 0);
+         g
+     }
+ 
+@@ -130,6 +239,7 @@
+             p.chroma.iter().for_each(|(_, b)| add(b));
+             e.masks.planes().for_each(&mut add);
+         }
++        self.painted.lock().unwrap_or_else(|e| e.into_inner()).iter().for_each(|p| add(&p.plane));
+         if let Some((_, b)) = &*self.source.lock().unwrap_or_else(|e| e.into_inner()) {
+             add(b);
+         }
+@@ -139,6 +249,7 @@
+     /// Drop everything (e.g. when memory is needed).
+     pub fn clear(&self) {
+         self.lock().clear();
++        self.painted.lock().unwrap_or_else(|e| e.into_inner()).clear();
+         *self.source.lock().unwrap_or_else(|e| e.into_inner()) = None;
+     }
+ 
+@@ -209,7 +320,10 @@
+     fn grid(&mut self, name: &str, params: &[u32], inputs: [Option<&Buf>; 3], (w, h): (usize, usize)) {
+         let completed = self.completed.take().unwrap_or_else(|| self.zeroed(1));
+         let [nx, ny, _] = groups2(w, h, [16, 16]);
+-        self.grid_groups += nx * ny;
++        // CedarLabs (T073): the two sampling kernels don't count their tiles (see `band_pixel` in geom.wgsl)
++        if !matches!(name, "sample_affine" | "sample_warp") {
++            self.grid_groups += nx * ny;
++        }
+         let rows = (BAND_PIXELS as u32 / 256 / nx).max(1);
+         let mut p = params.to_vec();
+         p.push(0);
+@@ -449,6 +563,19 @@
+     out
+ }
+ 
++/// CedarLabs (T081): [`gaussian_fir`] of a three-channel image. Two passes where [`gaussian`] takes six: for the small sigmas
++/// of `colorops::PointsSoft` in a view, a third of its time.
++fn gaussian_fir3(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, sigma: f32) -> Buf {
++    let taps = lightcraft_raster::blur::gauss_taps(sigma);
++    let taps_buf = cx.gpu.upload(&taps);
++    let r = (taps.len() / 2) as u32;
++    let (tmp, out) = (cx.gpu.buffer(3 * w * h), cx.gpu.buffer(3 * w * h));
++    let p = [w as u32, h as u32, r];
++    cx.run("gauss_h3", &p, &[Some(src), Some(&taps_buf), Some(&tmp)], groups2(w, h, [16, 16]));
++    cx.run("gauss_v3", &p, &[Some(&tmp), Some(&taps_buf), Some(&out)], groups2(w, h, [16, 16]));
++    out
++}
++
+ /// Resample taps of `lightcraft_raster::resample::resize`, packed for the `resize_*` kernels.
+ fn taps(src: usize, dst: usize, filter: Filter) -> Vec<u32> {
+     let w = lightcraft_raster::resample::weights(src, dst, filter);
+@@ -958,10 +1085,28 @@
      let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == plan.lin_key) {
          Some((_, b)) => b,
          None => {
@@ -136,9 +317,9 @@ diff -ruN a/src/render.rs b/src/render.rs
 +                    }
 +                };
              }
--            let (_, black) = *black_noise.get_or_insert_with(|| (plan.noise_key, lightcraft_pipeline::black_noise(src, info, &plan)));
+-            let (_, black) = *black_noise.get_or_insert_with(|| (plan.black_key, lightcraft_pipeline::black_noise(src, info, &plan)));
 +            let (_, black) = *black_noise.get_or_insert_with(|| {
-+                (plan.noise_key, match ahead {
++                (plan.black_key, match ahead {
 +                    Some((_, b)) => b,
 +                    None => lightcraft_pipeline::black_noise(src, info, &plan),
 +                })
@@ -146,7 +327,124 @@ diff -ruN a/src/render.rs b/src/render.rs
              Arc::new(linear(&mut cx, &sampled, info, &plan, &mut host, colour_noise.as_ref().map(|c| &c.1), black))
          }
      };
-@@ -1526,10 +1591,17 @@
+@@ -981,7 +1126,7 @@
+     lap("planes", &mut t, &mut cx);
+ 
+     // 4. masks
+-    let (masks, terms) = masks(&mut cx, &lin, &prep, &plan, &mut host, alphas.as_mut());
++    let (masks, terms) = masks(&mut cx, &lin, &prep, &plan, &mut host, stages.map(|c| (c, src)), alphas.as_mut());
+     lap("masks", &mut t, &mut cx);
+     // A concurrent view must not reuse these stages before finish verifies their workgroup count.
+     let verified = |output| {
+@@ -1213,6 +1358,8 @@
+     aux: Buf,
+     deep: bool,
+     width: usize,
++    /// CedarLabs (T081): with Point Color samples, the blur of the colour they get.
++    soft: Option<f32>,
+ }
+ 
+ struct FinishInputs<'a> {
+@@ -1263,7 +1410,9 @@
+         if crate::ctx::failed() {
+             return None;
+         }
+-        Some(Self { texture: present.texture, params: p, aux, deep, width: plan.w })
++        // CedarLabs (T081): the Point Color samples' input without its grain (`colorops::PointsSoft`)
++        let soft = (!fp.ops.points.is_empty()).then(|| lightcraft_pipeline::masks::color_range_blur(&plan.frame, plan.w));
++        Some(Self { texture: present.texture, params: p, aux, deep, width: plan.w, soft })
+     }
+ 
+     fn dispatch(&mut self, cx: &mut Cx<'_>, inputs: &FinishInputs<'_>, band: std::ops::Range<usize>, fault: Option<crate::Fault>) -> Option<Buf> {
+@@ -1277,15 +1426,44 @@
+             let groups = [gpu.device.limits().max_compute_workgroups_per_dimension + 1, 1, 1];
+             gpu.run(enc, "box_h", &[0; 5], &[Some(&self.aux), Some(&out)], groups, None);
+         }
+-        // in bands of rows: each dispatch (and submission) stays short on a slow GPU
+-        let rows = (BAND_PIXELS / w.max(1) / 16 * 16).max(16); // whole workgroups: bands never overlap
+-        let y0_at = crate::params::index("Y0").unwrap_or(0);
+         let p = &mut self.params;
+         p[crate::params::index("H")?] = h as u32;
+         p[crate::params::index("BAND_Y")?] = band.start as u32;
+         if self.texture {
+             p[crate::params::index("SHP_OFF")?] = n as u32;
+         }
++        // CedarLabs (T081): a pass that writes the colour the samples get, blurred and bound after the mask planes
++        let mut with_soft: Option<Buf> = None;
++        if let Some(sigma) = self.soft {
++            let (probe_at, off_at) = (crate::params::index("PROBE")?, crate::params::index("SOFT_OFF")?);
++            self.params[probe_at] = 1;
++            let lab = cx.gpu.buffer(3 * n);
++            self.pass(cx, inputs, inputs.masks, &lab, h, fault);
++            self.params[probe_at] = 0;
++            let soft = gaussian_fir3(cx, &lab, w, h, sigma);
++            with_soft = Some(match inputs.masks {
++                None => soft,
++                Some(m) => {
++                    self.params[off_at] = m.len as u32;
++                    let all = cx.gpu.buffer(m.len + 3 * n);
++                    cx.copy_into(m, &all, 0);
++                    cx.copy_into(&soft, &all, m.len);
++                    all
++                }
++            });
++        }
++        self.pass(cx, inputs, with_soft.as_ref().or(inputs.masks), &out, h, fault);
++
++        Some(out)
++    }
++
++    /// The finish kernel over the `h` rows of its band.
++    fn pass(&mut self, cx: &mut Cx<'_>, inputs: &FinishInputs<'_>, masks: Option<&Buf>, out: &Buf, h: usize, fault: Option<crate::Fault>) {
++        let w = self.width;
++        // in bands of rows: each dispatch (and submission) stays short on a slow GPU
++        let rows = (BAND_PIXELS / w.max(1) / 16 * 16).max(16); // whole workgroups: bands never overlap
++        let y0_at = crate::params::index("Y0").unwrap_or(0);
++        let p = &mut self.params;
+         for y0 in (0..h).step_by(rows).filter(|_| fault != Some(crate::Fault::DropWork)) {
+             p[y0_at] = y0 as u32;
+             cx.run(
+@@ -1298,15 +1476,13 @@
+                     inputs.clarity,
+                     inputs.tex,
+                     inputs.dark,
+-                    inputs.masks,
++                    masks,
+                     Some(&self.aux),
+-                    Some(&out),
++                    Some(out),
+                 ],
+                 groups2(w, rows.min(h - y0), [16, 16]),
+             );
+         }
+-
+-        Some(out)
+     }
+ }
+ 
+@@ -1354,6 +1530,10 @@
+         chroma: !terms.is_empty() && planes.chroma.is_some(),
+     };
+     let mut finish = Finish::new(&mut cx, plan, info, req, 0., &terms, &present)?;
++    // CedarLabs (T081): the samples' input is blurred across rows, which a band doesn't have: the CPU renders it
++    if finish.soft.is_some() {
++        return None;
++    }
+     #[cfg(test)]
+     BAND_PREPARATIONS.set(BAND_PREPARATIONS.get() + 1);
+     let p = lightcraft_pipeline::prepare_for_finish(src, info, plan, req);
+@@ -1571,6 +1751,10 @@
+     if !lightcraft_pipeline::lens_blur::renders(s, lightcraft_pipeline::masks::max_masks(&plan.frame, w, h)) {
+         return img;
+     }
++    // CedarLabs (T073): the kernels are for the processes that came with them; an earlier one keeps the CPU's blur
++    if s.process.process() < lightcraft_pipeline::REVISED_V18 {
++        return host_lens_blur(cx, &img, plan);
++    }
+     device_lens_blur(cx, img, plan).unwrap_or_else(|original| host_lens_blur(cx, &original, plan))
+ }
+ 
+@@ -1993,10 +2177,17 @@
      for (k, &(delta, rate)) in plan.iter().enumerate() {
          let dp = [n as u32, w as u32, bh as u32, delta as u32, rate.to_bits()];
          for _ in 0..2 {
@@ -168,9 +466,621 @@ diff -ruN a/src/render.rs b/src/render.rs
          }
          if let Some(&(next, _)) = plan.get(k + 1) {
              nrcj(cx, "nrcj_paths", n, &[n as u32, w as u32, bh as u32, delta as u32], &paths, None, &scratch);
+@@ -2082,13 +2273,139 @@
+     Prep { log_l, base, clarity, texture, sharpen, dark, chroma, air }
+ }
+ 
+-/// Most brush dabs the mask kernel evaluates per pixel (more: the CPU rasterizes the brush).
++/// Most brush dabs the mask kernel evaluates per pixel in one dispatch (more in one stroke: the CPU rasterizes the brush).
+ const MAX_DABS: usize = 4096;
+ 
++/// CedarLabs (T071): most work of a whole brush on the GPU, over as many dispatches as it takes: the dabs of each stroke ×
++/// the pixels of the frame inside its bounding box (more: the CPU, some ten times slower at it). An Apple M5 does 6e10 a
++/// second: a GPU ten times slower still ends well before the readback's 60 s, past which the process gives up on it. A brush
++/// of up to [`MAX_DABS`] goes to the GPU whatever its work, as in one dispatch.
++const MAX_BRUSH_WORK: f64 = (1u64 << 37) as f64;
++
++/// CedarLabs (T071): most dabs of a whole brush on the GPU: what is built before anything decides.
++const MAX_BRUSH_DABS: usize = 64 * MAX_DABS;
++
++/// CedarLabs (T071): the work of one stroke (see [`MAX_BRUSH_WORK`]).
++fn stroke_work(d: &lightcraft_pipeline::masks::BrushDabs, w: usize, h: usize) -> f64 {
++    let span = |v: &dyn Fn(&lightcraft_geom::Point) -> f64, most: usize| {
++        let (lo, hi) = d.dabs.iter().map(v).fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
++        ((hi + d.r).min(most as f64) - (lo - d.r).max(0.0)).max(0.0)
++    };
++    d.dabs.len() as f64 * span(&|q| q.x, w) * span(&|q| q.y, h)
++}
++
++/// CedarLabs (T071): the coverage of a brush without Auto Mask, before its invert: from what is kept of it, the strokes it
++/// lacks in dispatches of at most [`MAX_DABS`]. `None`: the CPU rasterizes it (too much work). Which of the two depends on the strokes and the size alone, never on what is kept, so a render is the
++/// same with a cache and without one. `head` is the kernel's size and position words.
++#[allow(clippy::too_many_arguments)]
++fn paint(
++    cx: &mut Cx<'_>,
++    lin: &Buf,
++    log_l: &Buf,
++    plan: &Plan<'_>,
++    frame: &lightcraft_pipeline::geometry::Frame,
++    kept: Option<(&GpuStages, &Arc<Rgb32f>)>,
++    on_photo: bool,
++    by: (u32, usize),
++    strokes: &[lightcraft_develop::BrushStroke],
++    head: &[u32],
++) -> Option<Arc<Buf>> {
++    let (w, h) = (plan.w, plan.h);
++    let kept = kept.filter(|_| KEEP_PAINTED.load(std::sync::atomic::Ordering::Relaxed));
++    let from = kept.and_then(|(c, src)| c.painted(src, plan.geo, on_photo, strokes));
++    let (mut done, mut total, mut work) = from.as_ref().map_or((0, 0, 0.0), |p| (p.strokes.len(), p.dabs, p.work));
++    if done == strokes.len() && done > 0 {
++        return from.map(|p| p.plane);
++    }
++    if from.as_ref().is_some_and(|p| p.cpu) {
++        return None;
++    }
++    let (mut before, mut before_work) = (total, work);
++    // no more than what decides is ever built: a stroke may otherwise construct two million dabs (#1520)
++    let mut dabs = std::collections::VecDeque::with_capacity(strokes.len() - done);
++    for st in &strokes[done..] {
++        let d = lightcraft_pipeline::masks::brush_dabs_within(st, frame, w, h, MAX_BRUSH_DABS - total + 1);
++        // CedarLabs (T073): pen pressure stays on the CPU, as the photos already painted with it were seen: the pressure kernel
++        // is up to 15 levels of 255 away from it at a point under strong adjustments
++        if !d.pressure.is_empty() {
++            return None;
++        }
++        total += d.dabs.len();
++        work += stroke_work(&d, w, h);
++        if total > MAX_BRUSH_DABS || (total > MAX_DABS && work > MAX_BRUSH_WORK) {
++            return None;
++        }
++        dabs.push_back(d);
++    }
++    let mut plane = from.map(|p| p.plane);
++    while !dabs.is_empty() || plane.is_none() {
++        let next = cx.gpu.buffer(w * h);
++        if let Some(p) = &plane {
++            cx.copy_into(p, &next, 0);
++        }
++        // the next strokes that fit in a dispatch, all but the last one first (painting goes on from there), or a part of one
++        // that doesn't: (aux, which part it is)
++        let mut parts: Vec<(&'static str, Vec<f32>, u32)> = Vec::new();
++        let mut room = MAX_DABS;
++        let mut batch = Vec::new();
++        while dabs.front().is_some_and(|d| d.dabs.len() <= room) {
++            let Some(d) = dabs.pop_front() else { break };
++            room -= d.dabs.len();
++            batch.push(d);
++            if dabs.len() == 1 {
++                break;
++            }
++        }
++        if batch.is_empty()
++            && let Some(d) = dabs.pop_front()
++        {
++            let (kernel, whole) = brush_aux(std::slice::from_ref(&d), true);
++            let (record, all) = whole.split_at(STROKE_WORDS);
++            let stride = all.len() / d.dabs.len().max(1);
++            let chunks: Vec<_> = all.chunks((stride * MAX_DABS).max(1)).collect();
++            for (k, c) in chunks.iter().enumerate() {
++                let aux = [&[STROKE_WORDS as f32, (c.len() / stride) as f32], &record[2..], c].concat();
++                parts.push((kernel, aux, (k > 0) as u32 | ((k + 1 < chunks.len()) as u32) << 1));
++            }
++            batch.push(d);
++        } else {
++            // (a brush without strokes still binds one word)
++            let (kernel, mut aux) = brush_aux(&batch, true);
++            aux.resize(aux.len().max(1), 0.0);
++            parts.push((kernel, aux, 0));
++        }
++        let state = (parts.len() > 1).then(|| cx.gpu.buffer(2 * w * h));
++        for (kernel, aux, part) in &parts {
++            let mut p = head.to_vec();
++            p.extend([if parts.len() > 1 { 1 } else { batch.len() as u32 }, plane.is_some() as u32, *part]);
++            let aux = cx.gpu.upload(aux);
++            cx.run(kernel, &p, &[Some(lin), Some(log_l), Some(&aux), Some(&next), state.as_ref()], groups2(w, h, [16, 16]));
++            // a dispatch this heavy goes on its own
++            cx.flush();
++        }
++        STROKES_PAINTED.fetch_add(batch.len(), std::sync::atomic::Ordering::Relaxed);
++        done += batch.len();
++        for d in &batch {
++            before += d.dabs.len();
++            before_work += stroke_work(d, w, h);
++        }
++        let next = Arc::new(next);
++        if let Some((c, src)) = kept.filter(|_| dabs.len() <= 1) {
++            let (src, strokes) = (Arc::downgrade(src), strokes[..done].to_vec());
++            let (dabs, work, plane) = (before, before_work, next.clone());
++            c.keep_painted(Painted { src, geo: plan.geo, on_photo, by, strokes, dabs, work, cpu: false, plane });
++        }
++        plane = Some(next);
++    }
++    plane
++}
++
++/// Words of a stroke header of [`brush_aux`].
++const STROKE_WORDS: usize = 12;
++
+ /// The brush kernel and its data: 12-word stroke headers followed by dab records. Each dab
+ /// stores x, y and flow, followed by radius and hard core if any stroke has varying pressure.
+ fn brush_aux(dabs: &[BrushDabs], erase: bool) -> (&'static str, Vec<f32>) {
+-    const STROKE_WORDS: usize = 12;
+     let varying = dabs.iter().any(|d| d.pressure.windows(2).any(|p| p[0] != p[1]));
+     let (kernel, stride) = if varying { ("shape_pressure", 5) } else { ("shape", 3) };
+     let mut aux = vec![0.0; STROKE_WORDS * dabs.len()];
+@@ -2164,6 +2481,7 @@
+     prep: &Prep,
+     plan: &Plan<'_>,
+     host: &mut Host,
++    kept: Option<(&GpuStages, &Arc<Rgb32f>)>,
+     mut alphas: Option<&mut AlphaCache<Buf>>,
+ ) -> (Option<Buf>, Vec<[f32; MASK_TERMS]>) {
+     use lightcraft_develop::{MaskOp, MaskShape};
+@@ -2189,7 +2507,10 @@
+     }
+     let comp_plane = cx.gpu.buffer(n);
+     for (mi, m) in list.iter().enumerate() {
+-        let key = alphas.is_some().then(|| alpha_key(m, keys, ev));
++        // CedarLabs (T073): what is painted of a brush is already kept, under a limit (`GpuStages::painted`): not its alpha too
++        let painted = m.refine <= 0.0
++            && m.components.iter().all(|c| matches!(&c.shape, MaskShape::Brush { strokes } if !strokes.iter().any(|s| s.auto_mask)));
++        let key = (alphas.is_some() && !painted).then(|| alpha_key(m, keys, ev));
+         if let Some(key) = key
+             && let Some((_, b)) = old.iter().find(|(k, _)| *k == key)
+         {
+@@ -2203,7 +2524,8 @@
+         let frame = &*mframe;
+         let warped = frame.mask_warp().is_some();
+         let mut first = true;
+-        for comp in &m.components {
++        for (ci, comp) in m.components.iter().enumerate() {
++            let by = (m.id, ci);
+             let op = match comp.op {
+                 _ if first => 0u32,
+                 MaskOp::Add => 1,
+@@ -2216,7 +2538,8 @@
+             let f32s = |v: &[f64]| v.iter().map(|x| (*x as f32).to_bits()).collect::<Vec<u32>>();
+             let mut aux: Vec<f32> = Vec::new();
+             let mut shape_kernel = "shape";
+-            let mut own: Option<Buf> = None;
++            let mut own: Option<Arc<Buf>> = None;
++            let mut soft: Option<Buf> = None;
+             let kind = match &comp.shape {
+                 MaskShape::Linear { .. } | MaskShape::Radial { .. } if warped => None,
+                 MaskShape::Linear { start, end } => {
+@@ -2243,8 +2566,27 @@
+                     let samples = samples.iter().take(lightcraft_develop::MAX_COLOR_RANGE_SAMPLES);
+                     p.extend([tol.to_bits(), ev.exp2().to_bits(), samples.len() as u32]);
+                     aux.extend(samples.flat_map(|s| s.map(|v| v as f32)));
++                    // CedarLabs (T072): the photo without its grain, averaged in OkLab, as in `masks::shape_alpha`
++                    let lab = cx.gpu.buffer(3 * n);
++                    cx.run("select_lab", &[n as u32, ev.exp2().to_bits()], &[Some(lin), None, None, Some(&comp_plane), Some(&lab)], groups1(n));
++                    soft = Some(gaussian(cx, &lab, w, h, 3, lightcraft_pipeline::masks::color_range_blur(frame, w)));
+                     Some(3)
+                 }
++                MaskShape::Brush { strokes } if !strokes.iter().any(|s| s.auto_mask) => {
++                    p[2] = 4;
++                    p[3] = 0;
++                    own = paint(cx, lin, &prep.log_l, plan, frame, kept, m.on_photo, by, strokes, &p);
++                    if comp.invert {
++                        // on a copy: what is kept is not inverted
++                        own = own.map(|plane| {
++                            let inv = cx.gpu.buffer(n);
++                            cx.copy_into(&plane, &inv, 0);
++                            cx.run("finalize", &[n as u32, 0, 0, 1, 1f32.to_bits()], &[None, None, None, Some(&comp_plane), Some(&inv)], groups1(n));
++                            Arc::new(inv)
++                        });
++                    }
++                    None
++                }
+                 MaskShape::Brush { strokes } => {
+                     // The kernel takes at most MAX_DABS across the whole mask, so no more than
+                     // that (plus one, to tell "at it" from "past it") is ever built: each stroke
+@@ -2259,7 +2601,8 @@
+                             d
+                         })
+                         .collect();
+-                    if dabs.iter().map(|d| d.dabs.len()).sum::<usize>() > MAX_DABS {
++                    // (CedarLabs, T073: pen pressure on the CPU, see `paint`)
++                    if dabs.iter().map(|d| d.dabs.len()).sum::<usize>() > MAX_DABS || dabs.iter().any(|d| !d.pressure.is_empty()) {
+                         None
+                     } else if dabs.iter().any(|d| d.auto) {
+                         // Auto Mask: stroke by stroke (each one refined before it's combined)
+@@ -2269,7 +2612,7 @@
+                             let mut q = p.clone();
+                             q[2] = 4;
+                             q[3] = 0;
+-                            q.push(1);
++                            q.extend([1, 0, 0]);
+                             let (kernel, aux) = brush_aux(std::slice::from_ref(d), false);
+                             let aux = cx.gpu.upload(&aux);
+                             cx.run(kernel, &q, &[Some(lin), Some(&prep.log_l), Some(&aux), Some(&stroke), Some(&brush)], groups2(w, h, [16, 16]));
+@@ -2288,10 +2631,10 @@
+                         if comp.invert {
+                             cx.run("finalize", &[n as u32, 0, 0, 1, 1f32.to_bits()], &[None, None, None, Some(&stroke), Some(&brush)], groups1(n));
+                         }
+-                        own = Some(brush);
++                        own = Some(Arc::new(brush));
+                         None
+                     } else {
+-                        p.push(dabs.len() as u32);
++                        p.extend([dabs.len() as u32, 0, 0]);
+                         (shape_kernel, aux) = brush_aux(&dabs, true);
+                         Some(4)
+                     }
+@@ -2303,7 +2646,7 @@
+                 Some(k) => {
+                     p[2] = k;
+                     let aux = (!aux.is_empty()).then(|| cx.gpu.upload(&aux));
+-                    cx.run(shape_kernel, &p, &[Some(lin), Some(&prep.log_l), aux.as_ref(), Some(&comp_plane), Some(&alpha)], groups2(w, h, [16, 16]));
++                    cx.run(shape_kernel, &p, &[Some(lin), Some(soft.as_ref().unwrap_or(&prep.log_l)), aux.as_ref(), Some(&comp_plane), Some(&alpha)], groups2(w, h, [16, 16]));
+                     None
+                 }
+                 None => {
+@@ -2313,13 +2656,22 @@
+                         let (img, l) = host.mask_guide(cx, lin, &prep.log_l, w, h);
+                         cpu_masks::shape_alpha(&comp.shape, frame, w, h, img, l, ev, mattes)
+                     });
++                    if let (MaskShape::Brush { strokes }, Some((c, src))) = (&comp.shape, kept)
++                        && KEEP_PAINTED.load(std::sync::atomic::Ordering::Relaxed)
++                        && !strokes.iter().any(|s| s.auto_mask)
++                    {
++                        STROKES_PAINTED.fetch_add(strokes.len(), std::sync::atomic::Ordering::Relaxed);
++                        let plane = Arc::new(cx.gpu.upload(&v.data));
++                        let (src, strokes) = (Arc::downgrade(src), strokes.clone());
++                        c.keep_painted(Painted { src, geo: plan.geo, on_photo: m.on_photo, by, strokes, dabs: 0, work: 0.0, cpu: true, plane });
++                    }
+                     if comp.invert {
+                         v.data.iter_mut().for_each(|x| *x = 1.0 - *x);
+                     }
+-                    Some(cx.gpu.upload(&v.data))
++                    Some(Arc::new(cx.gpu.upload(&v.data)))
+                 }
+             };
+-            let cbuf = plane.as_ref().unwrap_or(&comp_plane);
++            let cbuf = plane.as_deref().unwrap_or(&comp_plane);
+             let k = [n as u32, 0, mi as u32, op];
+             cx.run("combine", &k, &[None, None, None, Some(cbuf), Some(&alpha)], groups1(n));
+         }
+diff -ruN a/src/wgsl/finish.wgsl b/src/wgsl/finish.wgsl
+--- a/src/wgsl/finish.wgsl
++++ b/src/wgsl/finish.wgsl
+@@ -495,32 +495,43 @@
+     return w;
+ }
+ 
+-// `PointK::apply` for Point Color sample `k` (OkLCh in, OkLCh out).
+-fn point_color(k: u32, lch: vec3<f32>) -> vec3<f32> {
++// `PointK::weight` for Point Color sample `k` (OkLCh in).
++fn point_weight(k: u32, lch: vec3<f32>) -> f32 {
+     let o = F_PC + k * POINT_WORDS;
+     let sl = pf(o);
+     let sc = pf(o + 1u);
+     let sh = pf(o + 2u);
+-    let var_k = pf(o + 6u);
+     let wh_ = pf(o + 7u);
+     let wc_ = pf(o + 8u);
+     let wl_ = pf(o + 9u);
+-    var l = lch.x;
+-    var c = lch.y;
+-    var h = lch.z;
++    let l = lch.x;
++    let c = lch.y;
++    let h = lch.z;
+     var wh = 1.0;
+     if (sc >= 0.02) {
+         wh = (1.0 - sstep(0.5 * wh_, wh_, abs(wrap_angle(h - sh)))) * sstep(0.005, 0.025, c);
+     }
+     if (wh <= 0.0) {
+-        return lch;
++        return 0.0;
+     }
+     let wc = 1.0 - sstep(0.5 * wc_, wc_, abs(c - sc));
+     let wl = 1.0 - sstep(0.5 * wl_, wl_, abs(l - sl));
+-    let w = wh * wc * wl;
++    return wh * wc * wl;
++}
++
++// `PointK::apply` for sample `k` at weight `w` (OkLCh in, OkLCh out).
++fn point_shift(k: u32, lch: vec3<f32>, w: f32) -> vec3<f32> {
+     if (w <= 0.0) {
+         return lch;
+     }
++    let o = F_PC + k * POINT_WORDS;
++    let sl = pf(o);
++    let sc = pf(o + 1u);
++    let sh = pf(o + 2u);
++    let var_k = pf(o + 6u);
++    var l = lch.x;
++    var c = lch.y;
++    var h = lch.z;
+     h += w * (var_k * wrap_angle(h - sh) + pf(o + 3u));
+     c += w * var_k * (c - sc);
+     c = max(c * (1.0 + w * pf(o + 4u)), 0.0);
+@@ -528,11 +539,8 @@
+     return vec3<f32>(l, c, h);
+ }
+ 
+-// `ColorOps::apply`.
+-fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
+-    if (pu(F_OPS_IDENTITY) != 0u && local_sat == 0.0 && local_hue == 0.0) {
+-        return rgb;
+-    }
++// The colour mixer: linear Rec.2020 in, OkLCh out.
++fn mixed(rgb: vec3<f32>) -> vec3<f32> {
+     let lab0 = oklab(rgb);
+     var l = lab0.x;
+     var c = sqrt(lab0.y * lab0.y + lab0.z * lab0.z);
+@@ -554,12 +562,34 @@
+         c *= max(1.0 + ds, 0.0);
+         l += dl * chroma_w * sqrt(max(l, 0.05));
+     }
+-    for (var k = 0u; k < pu(F_NPC); k++) {
+-        let r = point_color(k, vec3<f32>(l, c, h));
+-        l = r.x;
+-        c = r.y;
+-        h = r.z;
++    return vec3<f32>(l, c, h);
++}
++
++// `ColorOps::apply` of output pixel `i`.
++fn color_ops(i: u32, rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
++    if (pu(F_OPS_IDENTITY) != 0u && local_sat == 0.0 && local_hue == 0.0) {
++        return rgb;
+     }
++    var lch = mixed(rgb);
++    if (pu(F_NPC) != 0u) {
++        // CedarLabs (T081): each sample measures the pixel as it is and without its grain (`colorops::points`, `own_share`)
++        let o = pu(F_SOFT_OFF) + 3u * i;
++        let b = vec3<f32>(masks[o], masks[o + 1u], masks[o + 2u]);
++        let bc = sqrt(b.y * b.y + b.z * b.z);
++        var soft = vec3<f32>(b.x, bc, select(atan2(b.z, b.y), 0.0, bc == 0.0));
++        let e = vec3<f32>(lch.x - b.x, lch.y * cos(lch.z) - b.y, lch.y * sin(lch.z) - b.z);
++        let away = sqrt(e.y * e.y + e.z * e.z + 0.25 * e.x * e.x);
++        for (var k = 0u; k < pu(F_NPC); k++) {
++            let ws = point_weight(k, soft);
++            let tol = pf(F_SOFT_TOL + k);
++            let share = max(sstep(0.5 * tol, tol, away), sstep(0.0, 0.5, ws));
++            lch = point_shift(k, lch, ws + max(point_weight(k, lch) - ws, 0.0) * share);
++            soft = point_shift(k, soft, ws);
++        }
++    }
++    var l = lch.x;
++    var c = lch.y;
++    var h = lch.z;
+     let vib = pf(F_VIBRANCE);
+     if (vib != 0.0) {
+         let low = 1.0 - clamp(c / 0.22, 0.0, 1.0);
+@@ -1072,11 +1102,12 @@
+     let ss = pf(F_SH) + lt[5];
+     if (hh != 0.0 || ss != 0.0) {
+         let ws = 1.0 - sstep(-4.8, 0.3, base);
+-        delta += ss * 1.7 * ws * sqrt(ws);
++        // CedarLabs (T073): both terms in one sum, as in 8bafed2: added one by one, the last bit rounds another way
+         if (pu(F_HS_RANGE) != 0u) {
+-            delta += hs_range_highlights(hh, base);
++            delta += ss * 1.7 * ws * sqrt(ws) + hs_range_highlights(hh, base);
+         } else {
+-            delta += hh * 1.7 * sstep(-1.0, 2.8, base);
++            let wh = sstep(-1.0, 2.8, base);
++            delta += ss * 1.7 * ws * sqrt(ws) + hh * 1.7 * wh;
+         }
+     }
+     if (lt[6] != 0.0) {
+@@ -1145,10 +1176,21 @@
+             if (yl > 1e-9) {
+                 d = monotone_chroma(c / yl - vec3<f32>(1.0), o, peak);
+             }
++        } else if (pu(F_RGB_TONE) != 0u) {
++            d = rgb_tone(c);
++            let k = chroma_scale(o);
++            if (k != 1.0) {
++                d = vec3<f32>(o) + (d - vec3<f32>(o)) * k;
++            }
++            let mx = max(d.x, max(d.y, d.z));
++            if (mx > peak) {
++                let t = clamp((mx - peak) / max(mx - o, 1e-6), 0.0, 1.0);
++                d = d + (o - d) * t;
++            }
+         } else {
+-            if (pu(F_RGB_TONE) != 0u) {
+-                d = rgb_tone(c);
+-            } else if (yl > 1e-9) {
++            // CedarLabs (T073): a branch of its own, written as in 8bafed2: sharing it with `rgb_tone`, Metal rounds the last
++            // bit of a clipped point another way
++            if (yl > 1e-9) {
+                 d = c * o / yl;
+             }
+             let k = chroma_scale(o);
+@@ -1177,7 +1219,15 @@
+     }
+ 
+     // --- colour
+-    d = color_ops(d, lt[11], lt[12]);
++    if (pu(F_PROBE) != 0u) {
++        // CedarLabs (T081): the Point Color samples' input, in OkLab, to be blurred for the pass that applies them
++        let q = mixed(d);
++        out[3u * i] = bitcast<u32>(q.x);
++        out[3u * i + 1u] = bitcast<u32>(q.y * cos(q.z));
++        out[3u * i + 2u] = bitcast<u32>(q.y * sin(q.z));
++        return;
++    }
++    d = color_ops(i, d, lt[11], lt[12]);
+     if (tint_on) {
+         let lab = oklab(d);
+         d = oklab_inv(vec3<f32>(lab.x, lab.y + tint_dir.x * 0.08 * tint_amt, lab.z + tint_dir.y * 0.08 * tint_amt));
+diff -ruN a/src/wgsl/gauss.wgsl b/src/wgsl/gauss.wgsl
+--- a/src/wgsl/gauss.wgsl
++++ b/src/wgsl/gauss.wgsl
+@@ -34,3 +34,45 @@
+     }
+     dst[g.y * w + g.x] = acc;
+ }
++
++// CedarLabs (T081): the same over three interleaved channels.
++@compute @workgroup_size(16, 16)
++fn gauss_h3(@builtin(global_invocation_id) g: vec3<u32>) {
++    let w = pu(0u);
++    let h = pu(1u);
++    let r = i32(pu(2u));
++    if (g.x >= w || g.y >= h) {
++        return;
++    }
++    let last = i32(w) - 1;
++    let row = g.y * w;
++    var acc = vec3<f32>(0.0);
++    for (var k = 0; k <= 2 * r; k++) {
++        let j = 3u * (row + u32(clamp(i32(g.x) + k - r, 0, last)));
++        acc += vec3<f32>(src[j], src[j + 1u], src[j + 2u]) * taps[u32(k)];
++    }
++    let j = 3u * (row + g.x);
++    dst[j] = acc.x;
++    dst[j + 1u] = acc.y;
++    dst[j + 2u] = acc.z;
++}
++
++@compute @workgroup_size(16, 16)
++fn gauss_v3(@builtin(global_invocation_id) g: vec3<u32>) {
++    let w = pu(0u);
++    let h = pu(1u);
++    let r = i32(pu(2u));
++    if (g.x >= w || g.y >= h) {
++        return;
++    }
++    let last = i32(h) - 1;
++    var acc = vec3<f32>(0.0);
++    for (var k = 0; k <= 2 * r; k++) {
++        let j = 3u * (u32(clamp(i32(g.y) + k - r, 0, last)) * w + g.x);
++        acc += vec3<f32>(src[j], src[j + 1u], src[j + 2u]) * taps[u32(k)];
++    }
++    let j = 3u * (g.y * w + g.x);
++    dst[j] = acc.x;
++    dst[j + 1u] = acc.y;
++    dst[j + 2u] = acc.z;
++}
+diff -ruN a/src/wgsl/geom.wgsl b/src/wgsl/geom.wgsl
+--- a/src/wgsl/geom.wgsl
++++ b/src/wgsl/geom.wgsl
+@@ -54,10 +54,17 @@
+     put(g.y * ow + g.x, vec3<f32>(src[j], src[j + 1u], src[j + 2u]));
+ }
+ 
++// CedarLabs (T073): `grid_pixel` without counting the tile. With the counter in the same kernel, Metal rounds the last bit of the
++// sample's position another way, and where a mask is 0 or almost 0 that bit decides which tint a point gets: up to 20 levels of
++// 255 in photos already developed.
++fn band_pixel(id: vec3<u32>, first: u32) -> vec2<u32> {
++    return vec2<u32>(id.x, id.y + first);
++}
++
+ // Bilinear resample through an affine (output px → base px). P: bw, bh, w, h, affine[6].
+ @compute @workgroup_size(16, 16)
+ fn sample_affine(@builtin(global_invocation_id) id: vec3<u32>) {
+-    let g = grid_pixel(id, pu(10u));
++    let g = band_pixel(id, pu(10u));
+     let w = pu(2u);
+     let h = pu(3u);
+     if (g.x >= w || g.y >= h) {
+@@ -168,7 +175,7 @@
+ 
+ @compute @workgroup_size(16, 16)
+ fn sample_warp(@builtin(global_invocation_id) id: vec3<u32>) {
+-    let g = grid_pixel(id, pu(WP_N));
++    let g = band_pixel(id, pu(WP_N));
+     let w = pu(2u);
+     let h = pu(3u);
+     if (g.x >= w || g.y >= h) {
+diff -ruN a/src/wgsl/mask.wgsl b/src/wgsl/mask.wgsl
+--- a/src/wgsl/mask.wgsl
++++ b/src/wgsl/mask.wgsl
+@@ -11,8 +11,10 @@
+ // P: w, h, kind, invert, affine[6], then per kind:
+ //   0 linear: a.xy, d.xy, |d|²         1 radial: centre.xy, cos, sin, rx, ry, feather, invert
+ //   2 luminance range: lo, hi, lo feather, hi feather, ev
+-//   3 colour range: tol, gain, sample count (OkLab triples in aux)
+-//   4 brush: stroke count (stroke records + dabs in aux)
++//   3 colour range: tol, gain, sample count (OkLab triples in aux); log_l is the blurred `select_lab`
++//   4 brush: stroke count (stroke records + dabs in aux), whether to go on from what `c` holds, and for a stroke split over
++//     several dispatches (it alone in aux): 1 not its first part (go on from its build-up and edge, in alpha), 2 not its last
++//     (leave them there and `c` as it is)
+ // `masks::chromaticity` of pixel i.
+ fn chroma_at(i: u32) -> vec3<f32> {
+     let c = vec3<f32>(img[3u * i], img[3u * i + 1u], img[3u * i + 2u]);
+@@ -77,13 +79,14 @@
+         let gain = pf(11u);
+         let c = vec3<f32>(img[3u * i], img[3u * i + 1u], img[3u * i + 2u]) * gain;
+         let lab = oklab(c / (1.0 + c));
++        // CedarLabs (T072): the pixel as it is or without its grain, whichever is nearer
++        let soft = vec3<f32>(log_l[3u * i], log_l[3u * i + 1u], log_l[3u * i + 2u]);
+         var best = 3.402823e38;
+         for (var k = 0u; k < pu(12u); k++) {
+             let s = vec3<f32>(aux[3u * k], aux[3u * k + 1u], aux[3u * k + 2u]);
+-            let da = lab.y - s.y;
+-            let db = lab.z - s.z;
+-            let dl = lab.x - s.x;
+-            best = min(best, sqrt(da * da + db * db + 0.25 * (dl * dl)));
++            let d = lab - s;
++            let ds = soft - s;
++            best = min(best, sqrt(min(d.y * d.y + d.z * d.z + 0.25 * (d.x * d.x), ds.y * ds.y + ds.z * ds.z + 0.25 * (ds.x * ds.x))));
+         }
+         v = 1.0 - sstep(tol * 0.5, tol, best);
+     } else if (kind == 4u) {
+@@ -94,6 +97,9 @@
+         let lp = log_l[i];
+         let chp = chroma_at(i);
+         let stride = select(3u, 5u, varying_pressure);
++        if (pu(11u) != 0u) {
++            v = c[i];
++        }
+         for (var k = 0u; k < pu(10u); k++) {
+             let o = 12u * k;
+             let auto_mask = aux[o + 10u] != 0.0;
+@@ -107,6 +113,10 @@
+             let stroke_hard = aux[o + 3u];
+             var keep = 1.0;
+             var edge = 0.0;
++            if ((pu(12u) & 1u) != 0u) {
++                keep = alpha[2u * i];
++                edge = alpha[2u * i + 1u];
++            }
+             for (var dab = 0u; dab < cnt; dab++) {
+                 // dab record: centre x, y, flow, and (with varying pressure) radius and hard core
+                 let j = off + stride * dab;
+@@ -147,6 +157,11 @@
+                     keep *= 1.0 - a * sim * flow;
+                 }
+             }
++            if ((pu(12u) & 2u) != 0u) {
++                alpha[2u * i] = keep;
++                alpha[2u * i + 1u] = edge;
++                continue;
++            }
+             var sa = min(1.0 - keep, aux[o + 4u]);
+             if (by_stroke) {
+                 // masks::stroke_coverage
+@@ -163,6 +178,20 @@
+         v = 1.0 - v;
+     }
+     c[i] = v;
++}
++
++// CedarLabs (T072): the photo a colour range measures → `alpha`, in OkLab (P[1] = exposure gain).
++@compute @workgroup_size(256)
++fn select_lab(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
++    let i = lin_index(g, nw);
++    if (i >= pu(0u)) {
++        return;
++    }
++    let c = vec3<f32>(img[3u * i], img[3u * i + 1u], img[3u * i + 2u]) * pf(1u);
++    let lab = oklab(c / (1.0 + c));
++    alpha[3u * i] = lab.x;
++    alpha[3u * i + 1u] = lab.y;
++    alpha[3u * i + 2u] = lab.z;
+ }
+ 
+ // Combine `c` into mask plane P[2]: P[3] = 0 copy, 1 add (max), 2 subtract, 3 intersect.
 diff -ruN a/src/wgsl/nrcj.wgsl b/src/wgsl/nrcj.wgsl
---- a/src/wgsl/nrcj.wgsl	2026-12-20 22:08:43
-+++ b/src/wgsl/nrcj.wgsl	2026-12-20 22:08:43
+--- a/src/wgsl/nrcj.wgsl
++++ b/src/wgsl/nrcj.wgsl
 @@ -441,6 +441,45 @@
      dst[2u * i + 1u] = o.y;
  }

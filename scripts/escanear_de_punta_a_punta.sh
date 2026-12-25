@@ -9,7 +9,7 @@
 #   bash scripts/escanear_de_punta_a_punta.sh
 set -euo pipefail
 RAIZ="$(cd "$(dirname "$0")/.." && pwd)"
-APP="$(bash "$RAIZ/scripts/empaquetar.sh")"
+APP="$(CEDAR_PRUEBAS=1 bash "$RAIZ/scripts/empaquetar.sh")"
 SALIDA="$RAIZ/build/escanear"
 rm -rf "$SALIDA"
 mkdir -p "$SALIDA/originales"

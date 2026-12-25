@@ -1,13 +1,20 @@
 # El oráculo de la exportación de CedarLabs (DT037): escribe con las funciones de Lightcraft, en el commit fijado, la tabla
 # con la que `cedar-develop` juzga su copia del tamaño y del enfoque de salida. Fuera del espacio de trabajo a propósito:
-# `lightcraft-engine` es la app entera (16 min en frío, 3,3 GB), y sólo hace falta al regenerar la tabla.
+# `lightcraft-engine` es la app entera (340 crates; 36 s desde cero sin optimizar, 16 min con `--release`), y sólo hace falta al regenerar la tabla.
 #
 #   cargo run > ../../fixtures/oraculo_lightcraft.json
 #   cargo run -- recetas > ../../fixtures/oraculo_recetas.json   (las recetas de exportación, DT038)
 #   cargo run -- nombres > ../../fixtures/oraculo_nombres.json   (los nombres de un lote, DT039)
 #   cargo run -- plantillas > ../../fixtures/oraculo_plantillas.json   (nombres y subcarpetas con plantilla, DT042)
 #   cargo run -- recorte > ../../fixtures/oraculo_recorte.json   (el recorte, el giro y el volteo, DT044)
+#   cargo run -- mascaras > ../../fixtures/oraculo_mascaras.json   (las máscaras, T069)
 #   cargo run -- geometria > ../../fixtures/oraculo_geometria.json   (el «Auto» del ángulo y la perspectiva, G4)
+#   cargo run -- automatico > ../../fixtures/oraculo_automatico.json   («Auto», el balance automático y la mezcla B/N, T079)
+#   cargo run -- color > ../../fixtures/oraculo_color.json   (el color por punto y arrastrar sobre la foto, T081)
+#   cargo run -- varias > ../../fixtures/oraculo_varias.json   (sumar a varias fotos e igualar su exposición, T085)
+#
+# La rev es la de `cedar_develop::ORACULO_REV`, la de antes de T073: juzga el proceso 19 y no se sube con la del motor. La lista de
+# sus órdenes, que sí es la de la rev enlazada, la escribe `../ordenes_lightcraft`.
 [package]
 name = "oraculo_lightcraft"
 version = "0.0.0"
@@ -16,8 +23,11 @@ publish = false
 
 [dependencies]
 lightcraft-engine = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
+lightcraft-pipeline = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
 lightcraft-develop = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
+lightcraft-geom = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
 lightcraft-catalog = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
+lightcraft-color = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
 lightcraft-raster = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
 lightcraft-scenes = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
 serde_json = "1"

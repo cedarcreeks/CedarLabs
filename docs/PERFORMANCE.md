@@ -171,6 +171,18 @@ Con eso quedaba un parón cada ~20 s, en el paso que tocara: 1 de 120 fuera en u
 espera en 15,9 y 16,4 ms). Con las dos cosas arregladas, tres corridas enteras seguidas del guion: **0 fuera en las tres**, peor p95
 29,2, 26,9 y 30,2 ms, mediana 14,2–14,3 ms. Durante los 1.200 borradores hay 10–12 superficies vivas (24–35 MB), sin crecer.
 
+**Las vistas con ⌥ (24-dic, T088, DT123).** 12 MP, vista de 2.120 px, GPU, mediana de un paso frente a la foto: exposición −26 %, negros −24 %, enfoque −22 %, ruido de −5 a −10 %, radio +22 %, detalle +24 % y enmascarar +29 % (3,7 → 4,7 ms). Con el bucle de Lightcraft en un solo núcleo, enmascarar tardaba 7,0 ms.
+
+**Mover un deslizador rehacía los menús y el inspector (24-dic, T093, DT124).** A8 sola, el Mac quieto. La de ayer (`f85f952`) y la de hoy por turnos; el motor solo, sin la app, da 0,1–0,4 ms más que ayer:
+
+| | pasadas | mediana de un paso | deslizadores de 120 fuera de A8 | peor p95 de cada pasada |
+|---|---|---|---|---|
+| ayer | 5 | 14,0–14,1 ms | 0 en las cinco | 25,9–27,2 ms |
+| hoy, antes del arreglo | 4 | 16,7 ms | 4, 8, 4 y 6 | 34,4–38,4 ms |
+| hoy, arreglada | 3 | 14,8–14,9 ms | 0, 0 y 1 | 29,2 · 28,9 · 37,9 ms |
+
+**Lo que queda, sin causa conocida**: ese «1» es un solo paso de 1.200 (`geometry.scale`) en que la GPU tardó 36,7 ms, con 9 los de al lado y sin espera en la ventana. **Y el primer paso de un arrastre** espera 16,6 ms donde ayer 13,1: aparecen los dos botones de la cabecera de la sección (T083). Dejarlos siempre puestos lo baja unos 2 ms y sube los demás pasos 0,4: no compensa. Dibujarlos sin AppKit no lo baja.
+
 **La vista no espera a su histograma (23-dic, T043, DT084).** A8 sola, la app de antes (`3673fb3`) y la nueva por turnos, el Mac quieto:
 
 | | pasadas | con algún deslizador fuera de A8 | peor p95 de cada pasada | cuenta más larga dentro de la vista | motor p50 |
@@ -214,6 +226,59 @@ de ruido tras la primera vista, como la app.
 
 El precalentado tarda 29–33 ms en el pool de fondo. Cada cambio ataca lo suyo: el modelo, el primer paso (−32 ms); la
 fusión, todos (−5,5 ms de p50 a 2048, −11 a 2560). Contado a Lightcraft en storytold/lightcraft#6366 (DT057).
+
+### Lo pintado con el pincel, guardado entre vistas (T071, DT099, 23-dic-2026)
+
+`banco_gpu 2560 pincel` (12 MP, vista de 2.560 px, sólo el motor, por la GPU): los pasos de un trazo de lado a lado sobre los que
+ya hay, y después 12 de la exposición de toda la foto. «Antes» es el commit `1867110`. Medianas, con ajustes en la
+máscara (la fila de 30 trazos de 0,04, en rojo); la vista sin máscara, 4,9–5,4 ms.
+
+| ya puestos | tamaño | exposición, antes | ahora | pintar, antes | ahora |
+|---|---|---|---|---|---|
+| 10 trazos | 0,04 | 46,5 ms | 7,3 ms | 47,5 ms | 10,1 ms |
+| 10 trazos | 0,15 | 28,4 ms | 8,2 ms | 28,8 ms | 9,9 ms |
+| 30 trazos | 0,04 | 488,8 ms (la CPU) | 7,5 ms | 490,4 ms (la CPU) | 10,3 ms |
+| 30 trazos | 0,01 | sin medir | 7,4 ms | sin medir | 8,7 ms |
+
+**En la app** (`mascaras_a8`, 12 MP, a pantalla completa, con los documentos leídos una vez: DT100), p95 por paso:
+
+| ya puestos | gesto | antes de DT100 | ahora |
+|---|---|---|---|
+| 10 trazos | pintar, con ajustes | 25,6 ms | 17,7 ms |
+| 10 trazos | exposición de la máscara | 31,7 ms | 23,4 ms |
+| 30 trazos | pintar, en rojo | 38,9 ms | 18,1 ms |
+| 30 trazos | exposición de la máscara | 45,9 ms | 22,6 ms |
+
+Lo que cuesta la primera vez (abrir la foto, o un tamaño nuevo), con trazos de 4.000 toques: 64.000 toques de tamaño 0,03, 0,39 s
+por la GPU y 3,4 s por la CPU; de tamaño 0,004, 80 y 122 ms.
+
+### Un rango de color, también sin el grano (T072, DT101, 23-dic-2026)
+
+`rango_grano FOTO 0 solo tiempo` (un negativo de 16 MP, vista de 2.560 px, sólo el motor, por la GPU; dos pasadas alternas de
+cada uno), un paso de la exposición de toda la foto:
+
+| | antes | ahora |
+|---|---|---|
+| con un rango de color | 4,6–4,8 ms (p95 5,0) | 11,2–11,3 ms (p95 11,5) |
+| sin máscara | 2,7 ms | 2,7 ms |
+
+## Subir de Lightcraft (T073, 25-dic-2026, DT128)
+
+Los dos motores por turnos, diez vueltas, mediana; el M5 enchufado y sin nada más en marcha. El límite, puesto antes: no más de un 5 % peor.
+
+| | `8bafed2` | 0.24.0 | |
+|---|---|---|---|
+| mover un deslizador, los 120, 2.120 px: mediana, p95 y el peor paso | 4,00 · 9,11 · 53,2 ms | 4,12 · 9,23 · 47,5 ms | +2,7 % · +1,3 % · −10,7 % |
+| la primera vista | 76,7 ms | 80,1 ms | +4,5 % |
+| exportar 12 Mpx | 1.074 ms | 1.062 ms | −1,1 % |
+| abrir y exportar un RAW de 26 Mpx; con todo movido | 1,17 s; 4,79 s | 1,11 s; 4,77 s | −5,7 %; −0,5 % |
+| memoria de pico: los 120 deslizadores; ese RAW con todo movido | 1.339 MB; 3.928 MB | 1.280 MB; 3.928 MB | −4,4 %; 0 % |
+
+Pintar una máscara, con 0 a 30 trazos ya hechos (diez casos, ocho vueltas): +1,5 % por paso; mover la exposición con ella puesta, +2,1 %, y en uno de los diez casos +5,5 % (0,4 ms).
+
+## El proceso de las fotos nuevas (T094, 25-dic-2026, DT129)
+
+El mismo motor con el proceso 19 y con el 28, por turnos, seis vueltas (doce al exportar), mediana. Mover un deslizador, los 120, 2.120 px: p50 4,11 → 4,08 ms, p95 9,20 → 9,15, la peor 48,0 → 47,5. La primera vista, 83,9 → 81,7 ms. Exportar 12 Mpx sin nada movido, 1.034 → 1.100 ms (+6,4 %, y no es ruido: los dos rangos no se tocan).
 
 ## Quitar el polvo (DT085, 23-dic-2026)
 

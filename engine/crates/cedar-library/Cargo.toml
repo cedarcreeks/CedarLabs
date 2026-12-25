@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 cedar-develop = { path = "../cedar-develop" }
 cedar-engine = { path = "../cedar-engine" }
-rusqlite = { version = "0.44.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "functions"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 

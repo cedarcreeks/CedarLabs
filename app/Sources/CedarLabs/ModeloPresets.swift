@@ -24,7 +24,7 @@ extension Modelo {
         p.canChooseDirectories = true
         p.allowedContentTypes = ["xmp", "lrtemplate", "dng"].compactMap { UTType(filenameExtension: $0) } + [.jpeg, .tiff]
         p.prompt = "Importar"
-        p.message = "Presets de Lightroom o Camera Raw (.xmp, .lrtemplate), carpetas enteras, o fotos con sus ajustes dentro."
+        p.message = "Presets de Lightroom o Camera Raw (.xmp, .lrtemplate), de la foto o de una máscara; carpetas enteras, o fotos con sus ajustes dentro."
         guard p.runModal() == .OK else { return }
         let urls = p.urls
         Task { await importarPresets(urls) }
@@ -32,17 +32,48 @@ extension Modelo {
 
     func importarPresets(_ urls: [URL]) async {
         guard let c = carpetaPresets else { return }
-        let r = await Task.detached { c.importar(urls) }.value
+        var r = await Task.detached { c.importar(urls) }.value
+        let m = guardarDeMascara(&r)
         await cargarPresetsImportados()
-        aviso = Self.resumen(r)
+        aviso = Self.resumen(r, m)
+    }
+
+    /// Los que eran de una máscara, a la biblioteca (DT144). Los que no se pueden guardar van con los demás fallos.
+    private func guardarDeMascara(_ r: inout CarpetaPresets.Informe) -> MascarasImportadas {
+        var m = MascarasImportadas()
+        guard let b = biblioteca, !r.deMascara.isEmpty else { return m }
+        for x in r.deMascara {
+            do {
+                if try b.importarAjustesMascara(x.nombre, x.ajustes, carpeta: x.carpeta) {
+                    m.nuevos.append(x.nombre)
+                    m.carpetas.insert(x.carpeta)
+                } else { m.yaEstaban += 1 }
+            } catch { r.fallos.append("«\(x.nombre)»: \(frase(error))") }
+        }
+        recargarAjustesGuardados()
+        return m
+    }
+
+    struct MascarasImportadas {
+        var nuevos: [String] = [], yaEstaban = 0, carpetas: Set<String> = []
+
+        /// Lo que entró, y dónde está.
+        var frase: String? {
+            guard !nuevos.isEmpty else { return nil }
+            let que = nuevos.count == 1 ? "«\(nuevos[0])» es para una máscara: está" : "\(nuevos.count) son para máscaras: están"
+            let donde = carpetas.count == 1 ? "en la carpeta «\(carpetas.first ?? "")»" : "en \(carpetas.count) carpetas"
+            return "\(que) en Máscaras, en «Ajustes guardados», \(donde)."
+        }
     }
 
     /// Lo que pasó al importar, en pocas líneas: cuántos, qué no se trajo (con los presets que lo llevaban) y qué falló.
-    static func resumen(_ r: CarpetaPresets.Informe) -> String {
+    static func resumen(_ r: CarpetaPresets.Informe, _ m: MascarasImportadas = MascarasImportadas()) -> String {
         func cuantos(_ n: Int, _ uno: String, _ varios: String) -> String { n == 1 ? uno : "\(n) \(varios)" }
         var l: [String] = []
         if !r.nuevos.isEmpty { l.append(r.nuevos.count == 1 ? "Importado «\(r.nuevos[0])»." : "Importados \(r.nuevos.count) presets.") }
-        if !r.yaEstaban.isEmpty { l.append(cuantos(r.yaEstaban.count, "Uno ya estaba.", "ya estaban.")) }
+        if let f = m.frase { l.append(f) }
+        let ya = r.yaEstaban.count + m.yaEstaban
+        if ya > 0 { l.append(cuantos(ya, "Uno ya estaba.", "ya estaban.")) }
         if !r.perdido.isEmpty {
             var de: [String: [String]] = [:]
             for (nombre, cosas) in r.perdido { for c in cosas { de[c, default: []].append(nombre) } }
@@ -121,7 +152,7 @@ struct MenuLightroom: View {
             Button("Exportar los ajustes de esta foto…") {
                 if let r = m.revelado { m.dialogoExportarPreset(.revelado(r), nombre: m.fotoSeleccionada?.nombre ?? "Mi preset") }
             }
-            .disabled(m.revelado == nil)
+            .disabled(!m.esRevelado)
             if let l = Modelo.presets {
                 Menu("Exportar un preset de CedarLabs") {
                     ForEach(l.grupos) { g in

@@ -7,11 +7,43 @@ set -euo pipefail
 RAIZ="$(cd "$(dirname "$0")/.." && pwd)"
 # Con la pantalla bloqueada ninguna app se pone delante, y los pasos de clic y de menú caen con errores que parecen de la app
 # (22-dic-2026): se dice antes de empezar.
-if ioreg -n Root -d1 | grep '"IOConsoleLocked" = Yes' > /dev/null; then
-    echo "verificar_app: la pantalla está bloqueada y la app no puede ponerse delante; desbloquéala y no toques el Mac mientras corre" >&2
+# CEDAR_SIN_MIRAR=1 la ensaya igual, a ciegas (25-dic-2026): la app se comporta como si tuviera el foco (`GuionSinMirar.swift`). Encuentra
+# fallos de noche; dar algo por ensayado sigue pidiendo la ventana de verdad, y por eso lo dice al empezar y al acabar.
+if [ "${CEDAR_SIN_MIRAR:-0}" = 1 ]; then
+    echo "verificar_app: A CIEGAS (CEDAR_SIN_MIRAR=1): no vale como ensayo en la ventana" >&2
+elif ioreg -n Root -d1 | grep '"IOConsoleLocked" = Yes' > /dev/null; then
+    echo "verificar_app: la pantalla está bloqueada y la app no puede ponerse delante; desbloquéala y no toques el Mac mientras corre (o CEDAR_SIN_MIRAR=1, a ciegas)" >&2
     exit 2
 fi
-APP="$(CEDAR_DEPURABLE=1 bash "$RAIZ/scripts/empaquetar.sh")"
+# Con la pantalla apagada las animaciones de AppKit no avanzan: el inspector no se cierra ni se abre, y cae lo que venga después
+# (24-dic-2026: 20 min buscando un fallo que no estaba en la app). Se enciende y se queda encendida mientras corre. Se comprueba: si se
+# está apagando en ese momento, la orden de encenderla se pierde.
+pantalla_apagada() {
+    python3 -c 'import ctypes, sys
+c = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+c.CGMainDisplayID.restype = ctypes.c_uint32
+sys.exit(0 if c.CGDisplayIsAsleep(c.CGMainDisplayID()) else 1)'
+}
+caffeinate -d -w $$ &
+for _ in 1 2 3 4 5; do
+    caffeinate -u -t 2
+    pantalla_apagada || break
+done
+if pantalla_apagada; then
+    echo "verificar_app: la pantalla está apagada y no se enciende; así las animaciones no avanzan y el guion no juzga nada" >&2
+    exit 2
+fi
+APP="$(CEDAR_DEPURABLE=1 CEDAR_PRUEBAS=1 bash "$RAIZ/scripts/empaquetar.sh")"
+# Cada ensayo empieza con los ajustes de fábrica, y en los suyos (T102): uno que dejó la barra lateral escondida hizo fallar a los siguientes.
+AJUSTES="$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")"
+[ "$AJUSTES" = com.cedarcreeks.CedarLabs.pruebas ] || { echo "verificar_app: esta app comparte los ajustes con la instalada: $AJUSTES" >&2; exit 1; }
+defaults delete "$AJUSTES" > /dev/null 2>&1 || true
+# CEDAR_BARRAS=1: con las barras de desplazamiento fijas, como con un ratón conectado. CEDAR_SIN_LATERAL=1: con la barra lateral escondida,
+# y la foto hasta el borde de la ventana.
+[ "${CEDAR_BARRAS:-0}" != 1 ] || defaults write "$AJUSTES" AppleShowScrollBars Always
+[ "${CEDAR_SIN_LATERAL:-0}" != 1 ] || defaults write "$AJUSTES" "NSSplitView Subview Frames principal, SidebarNavigationSplitView" \
+    -array "0.000000, 0.000000, 220.000000, 949.000000, YES, NO" "0.000000, 0.000000, 1186.000000, 949.000000, NO, NO"
+[ "${CEDAR_CONFIG:-release}" = release ] || echo "verificar_app: compilación de depuración, sólo para plantar defectos: sus tiempos no valen" >&2
 SALIDA="$RAIZ/build/verificar_app"
 rm -rf "$SALIDA"
 mkdir -p "$SALIDA"
@@ -20,8 +52,9 @@ LISTA="$SALIDA/lista.txt"
 # a una imagen real. Cada imagen real, en su carpeta, por si dos se llaman igual.
 ORIG="$SALIDA/originales"
 mkdir -p "$ORIG"
-# El negativo color (B1) va junto a los originales y fuera de la lista: el guion lo importa al final, como la persona.
-for f in srgb_q90.jpg p3_16.tif negativo_bn_16.tif negativo_color_16.tif; do cp -p "$RAIZ/engine/fixtures/$f" "$ORIG/$f"; done
+# El negativo color (B1) y la foto con datos de la toma (T085) van junto a los originales y fuera de la lista: el guion los importa
+# después, como la persona.
+for f in srgb_q90.jpg p3_16.tif negativo_bn_16.tif negativo_color_16.tif xtrans.raf meta_camara.jpg fuji_eggers.jpg; do cp -p "$RAIZ/engine/fixtures/$f" "$ORIG/$f"; done
 printf '%s\n' "$ORIG/srgb_q90.jpg" "$ORIG/p3_16.tif" "$ORIG/negativo_bn_16.tif" > "$LISTA"
 N=0
 for f in "$@"; do
@@ -42,7 +75,15 @@ mkdir -p "$ORIG/grande"
 # Con --pausa, al acabar el guion espera a que exista DIR/seguir: así `leaks` mira el proceso que hizo todo el trabajo.
 "$APP/Contents/MacOS/CedarLabs" --guion "$SALIDA" --lista "$LISTA" --grande "$GRANDE" --pausa 1 > "$SALIDA/guion.log" 2>&1 &
 PID=$!
-TOPE=300
+# Si se corta (Ctrl-C, un tope de tiempo), la app se va con el guion: el 25-dic había dos de hacía tres horas, una al 99 % de CPU.
+acabar() {
+    kill "$PID" 2>/dev/null || true
+    if [ "${CEDAR_SIN_MIRAR:-0}" = 1 ]; then echo "verificar_app: era A CIEGAS: falta en la ventana de verdad" >&2; fi
+}
+trap acabar EXIT
+trap 'exit 143' TERM INT HUP
+# 311 s sólo hasta A8 con las secciones del 24-dic (T088), en depuración: con 300 se cortaba sin estar colgado.
+TOPE=540
 # Cuánto llevaba quieto el teclado y el ratón, lo mínimo de la corrida: el guion conduce menús y teclas de la app, y con
 # alguien usando otra app delante esos pasos fallan por el foco (20-dic: 15 fallos de AppKit con Safari delante).
 QUIETO=999999
@@ -69,9 +110,11 @@ if kill -0 "$PID" 2>/dev/null; then
 fi
 RC=0
 wait "$PID" || RC=$?
-python3 - "$SALIDA/informe.json" "$RC" "$SALIDA/leaks.txt" "$QUIETO" <<'PY'
+APAGADA=0
+if pantalla_apagada; then APAGADA=1; fi
+python3 - "$SALIDA/informe.json" "$RC" "$SALIDA/leaks.txt" "$QUIETO" "$APAGADA" <<'PY'
 import json, re, sys
-ruta, rc, ruta_leaks, quieto = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+ruta, rc, ruta_leaks, quieto, apagada = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5] == "1"
 try:
     texto = open(ruta_leaks).read()
 except OSError:
@@ -101,6 +144,8 @@ if grandes:
 if not inf["ok"] or rc != 0:
     uso = (f" — alguien usó el teclado o el ratón durante la corrida (quieto como mínimo {quieto} s): los pasos de menús y"
            " teclas fallan sin la app delante; repetirla sin tocar el Mac") if quieto < 5 else ""
+    if apagada:
+        uso += " — la pantalla se apagó durante la corrida: las animaciones se quedan a medias; repetirla"
     sys.exit(f"verificar_app: FALLA (salida {rc}): {inf['fallos']}{uso}")
 print(f"verificar_app: ok en {inf['segundos']:.1f} s, motor {inf['motor']}")
 PY

@@ -24,7 +24,7 @@ use crate::image::Image;
 use crate::metadata::{ExportMeta, Resolution};
 use crate::proxy;
 use crate::tone::{self, ApplyOptions, RenderBuffer, ToneLut};
-use crate::{Error, Result};
+use crate::{Error, Result, motivo};
 
 /// Lo que declara cada nodo (§17.1).
 #[derive(Debug, Clone, Serialize)]
@@ -259,8 +259,31 @@ pub struct Session {
 
 /// Lee el original una vez, con la ruta en el error.
 pub fn read_original(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))
+    let mal = |que: &str| Error::Io(format!("{}: {que}", path.display()));
+    let io = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound => mal("no está"),
+        std::io::ErrorKind::PermissionDenied => mal("no hay permiso para leerlo"),
+        _ => mal(&e.to_string()),
+    };
+    // Antes de abrirlo: de una tubería se espera para siempre a que alguien escriba (T090).
+    let m = std::fs::metadata(path).map_err(io)?;
+    if m.is_dir() {
+        return Err(mal("es una carpeta"));
+    }
+    if !m.is_file() {
+        return Err(mal("no es un fichero"));
+    }
+    if m.len() == 0 {
+        return Err(mal("está vacío"));
+    }
+    if m.len() > MAX_FILE {
+        return Err(mal(&format!("ocupa {} GB, y se abren hasta {}", m.len() >> 30, MAX_FILE >> 30)));
+    }
+    std::fs::read(path).map_err(io)
 }
+
+/// Lo que ocupa como mucho un original: es lo que cabe en un TIFF, que cuenta en 32 bits.
+pub const MAX_FILE: u64 = 4 << 30;
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let d = Sha256::digest(bytes);
@@ -289,10 +312,15 @@ impl Session {
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Session> {
         let (img, format) = codec::decode(bytes)?;
+        Ok(Session::from_decoded(img, format, bytes, crate::metadata::resolution(bytes)))
+    }
+
+    /// Una sesión sobre una imagen que ya leyó otro (un RAW, T067) de los `bytes` del original, de los que sale su huella.
+    pub fn from_decoded(img: Image, format: SourceFormat, bytes: &[u8], resolution: Option<Resolution>) -> Session {
         let sha256 = sha256_hex(bytes);
         let source_key = key(&[&"decode", &1u32, &sha256, &img.color.cache_key()]);
-        Ok(Session {
-            resolution: crate::metadata::resolution(bytes),
+        Session {
+            resolution,
             path: None,
             format,
             sha256,
@@ -301,7 +329,7 @@ impl Session {
             source_key,
             cache: Mutex::new(Cache { entries: HashMap::new(), budget: DEFAULT_CACHE_BUDGET, used: 0, tick: 0 }),
             stats: Stats::default(),
-        })
+        }
     }
 
     pub fn image(&self) -> &Image {
@@ -569,7 +597,10 @@ impl Encoded {
         let bytes = &self.bytes;
         let dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let name = dest.file_name().ok_or_else(|| Error::Io("destino sin nombre".into()))?;
-        let tmp = dir.join(format!(".{}.cedarlabs-tmp", name.to_string_lossy()));
+        // Con la huella del nombre y no con el nombre: uno que ya mide lo máximo no admite ni una letra más. El mismo cada vez, para
+        // que el que deje una app muerta a mitad se pise al repetirlo.
+        let huella = &sha256_hex(name.as_encoded_bytes())[..16];
+        let tmp = dir.join(format!(".{huella}.cedarlabs-tmp"));
         let write = || -> std::io::Result<()> {
             use std::io::Write;
             let mut f = std::fs::File::create(&tmp)?;
@@ -579,17 +610,24 @@ impl Encoded {
         };
         if let Err(e) = write() {
             let _ = std::fs::remove_file(&tmp);
-            return Err(Error::Io(format!("{}: {e}", dest.display())));
+            let que = match e.kind() {
+                std::io::ErrorKind::NotFound => "su carpeta ya no está".into(),
+                _ => motivo(&e),
+            };
+            return Err(Error::Io(format!("{}: {que}", dest.display())));
         }
-        let source_unchanged = match &self.source {
-            Some(p) => std::fs::read(p).map(|b| sha256_hex(&b) == self.source_sha256).unwrap_or(false),
-            None => true,
-        };
-        if !source_unchanged {
-            return Err(Error::Internal(format!(
-                "el original cambió durante la sesión ({}): la exportación se hizo, pero hay que revisarlo",
-                self.source.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
-            )));
+        if let Some(p) = &self.source {
+            let b = read_original(p).map_err(|e| {
+                Error::Io(format!(
+                    "la exportación se hizo, pero no se puede comprobar que el original siga intacto: {e}"
+                ))
+            })?;
+            if sha256_hex(&b) != self.source_sha256 {
+                return Err(Error::Internal(format!(
+                    "el original cambió durante la sesión ({}): la exportación se hizo, pero hay que revisarlo",
+                    p.display()
+                )));
+            }
         }
         Ok(ExportReport {
             path: dest.display().to_string(),
@@ -599,7 +637,7 @@ impl Encoded {
             height: self.height,
             bits: self.bits,
             profile: self.profile.clone(),
-            source_unchanged,
+            source_unchanged: true,
             metadata: self.metadata.clone(),
             metadata_notes: self.metadata_notes.clone(),
         })

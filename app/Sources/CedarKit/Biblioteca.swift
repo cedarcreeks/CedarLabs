@@ -16,12 +16,43 @@ public final class BibliotecaMotor: @unchecked Sendable {
 
     deinit { cedar_library_free(puntero) }
 
-    /// La biblioteca por defecto, en Application Support.
-    public static func porDefecto() throws -> BibliotecaMotor {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("CedarLabs", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return try BibliotecaMotor(ruta: dir.appendingPathComponent("biblioteca.sqlite").path)
+    /// Dónde está la biblioteca por defecto, en Application Support.
+    public static var rutaPorDefecto: String {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("CedarLabs", isDirectory: true).appendingPathComponent("biblioteca.sqlite").path
+    }
+
+    /// Junta en el fichero de la biblioteca lo que siga en su auxiliar: al cerrar la app, para que quien lo copie se lo lleve todo.
+    public func juntar() throws { _ = try pedir("flush") }
+
+    // ── La biblioteca como fichero, sin abrirla (T090, DT121) ──
+
+    private static func pedir(_ ruta: String, _ peticion: [String: String]) throws -> String? {
+        let p = String(decoding: try JSONSerialization.data(withJSONObject: peticion, options: [.sortedKeys]), as: UTF8.self)
+        var j: UnsafeMutablePointer<CChar>? = nil
+        try llamar { cedar_library_file_request(ruta, p, &j, $0) }
+        return tomar(j)
+    }
+
+    /// Las copias que se pueden recuperar, la última primero.
+    public static func copias(de ruta: String) throws -> [CopiaBiblioteca] {
+        try decodificar([CopiaBiblioteca].self, pedir(ruta, ["op": "copies"]))
+    }
+
+    /// Hace la copia de hoy, si no está. Devuelve si la ha hecho.
+    @discardableResult
+    public static func copiarSiToca(_ ruta: String) throws -> Bool {
+        try decodificar(String?.self, pedir(ruta, ["op": "copy_if_due"])) != nil
+    }
+
+    /// Pone una copia en el sitio de la biblioteca, que queda apartada. Con ella cerrada. Devuelve dónde queda la apartada.
+    public static func recuperar(_ copia: CopiaBiblioteca, en ruta: String) throws -> String? {
+        try decodificar(String?.self, pedir(ruta, ["op": "restore", "copy": copia.path]))
+    }
+
+    /// Aparta la biblioteca: al abrirla otra vez, será una vacía. Con ella cerrada. Devuelve dónde queda la apartada.
+    public static func empezarDeNuevo(en ruta: String) throws -> String? {
+        try decodificar(String?.self, pedir(ruta, ["op": "start_over"]))
     }
 
     /// Importa la imagen de una sesión como fotograma, en un carrete o suelto.
@@ -68,6 +99,52 @@ public final class BibliotecaMotor: @unchecked Sendable {
         _ = try pedir("remove_export_recipe", ["id": id])
     }
 
+    // ── Ajustes de máscara guardados (T071, DT141) ──
+
+    /// Por nombre.
+    public func ajustesMascara() throws -> [AjustesMascara] {
+        try decodificar([AjustesMascara].self, pedir("mask_effects"))
+    }
+
+    public func crearAjustesMascara(_ nombre: String, _ ajustes: [String: Double], carpeta: String? = nil) throws -> AjustesMascara {
+        try decodificar(AjustesMascara.self, pedir("create_mask_effect", ["name": nombre, "adjust": ajustes, "folder": carpeta ?? NSNull()]))
+    }
+
+    /// Guarda unos traídos de fuera sin pisar los que hay (DT144): con su nombre y sus valores ya están y no se repiten; con su
+    /// nombre y otros valores, llevan un número. Dice si son nuevos.
+    public func importarAjustesMascara(_ nombre: String, _ ajustes: [String: Double], carpeta: String) throws -> Bool {
+        let hay = Dictionary(try ajustesMascara().map { ($0.nombre, $0) }) { a, _ in a }
+        let suyo = nombre.trimmingCharacters(in: .whitespacesAndNewlines)
+        for n in 1... {
+            let libre = n == 1 ? suyo : "\(suyo) \(n)"
+            if let ya = hay[libre] {
+                if ya.son(ajustes) { return false }
+                continue
+            }
+            _ = try crearAjustesMascara(libre, ajustes, carpeta: carpeta)
+            return true
+        }
+        return false
+    }
+
+    /// Cambia sus valores; las fotos donde se pusieron no cambian.
+    public func cambiarAjustesMascara(_ id: Int64, _ ajustes: [String: Double]) throws -> AjustesMascara {
+        try decodificar(AjustesMascara.self, pedir("update_mask_effect", ["id": id, "adjust": ajustes]))
+    }
+
+    public func renombrarAjustesMascara(_ id: Int64, a nombre: String) throws -> AjustesMascara {
+        try decodificar(AjustesMascara.self, pedir("rename_mask_effect", ["id": id, "name": nombre]))
+    }
+
+    public func borrarAjustesMascara(_ id: Int64) throws {
+        _ = try pedir("remove_mask_effect", ["id": id])
+    }
+
+    /// Elimina los de una carpeta, con ella.
+    public func borrarCarpetaAjustesMascara(_ carpeta: String) throws {
+        _ = try pedir("remove_mask_effect_folder", ["folder": carpeta])
+    }
+
     // ── Recetas de revelado (I13.4, X7, DT041) ──
 
     /// Las propias, por nombre.
@@ -83,6 +160,16 @@ public final class BibliotecaMotor: @unchecked Sendable {
 
     public func renombrarRecetaRevelado(_ id: Int64, a nombre: String) throws -> RecetaRevelado {
         try decodificar(RecetaRevelado.self, pedir("rename_recipe", ["id": id, "name": nombre]))
+    }
+
+    /// Cambia el revelado de una receta (T026, DT143): lo que pega, su nombre y lo demás se quedan.
+    public func cambiarRecetaRevelado(_ id: Int64, documento: DocumentoRevelado) throws -> RecetaRevelado {
+        try decodificar(RecetaRevelado.self, pedir("update_recipe", ["id": id, "document": objeto(documento)]))
+    }
+
+    /// Pone una receta en una carpeta; con `nil` o en blanco, la saca.
+    public func moverRecetaRevelado(_ id: Int64, a carpeta: String?) throws -> RecetaRevelado {
+        try decodificar(RecetaRevelado.self, pedir("set_recipe_folder", ["id": id, "folder": carpeta ?? NSNull()]))
     }
 
     public func borrarRecetaRevelado(_ id: Int64) throws {
@@ -122,8 +209,11 @@ public final class BibliotecaMotor: @unchecked Sendable {
         return try decodificar([Foto].self, pedir("frames", c))
     }
 
-    public func guardar(_ doc: any DocumentoMotor, foto: Int64) throws {
-        _ = try pedir("save_edit", ["frame": foto, "document": objeto(doc)])
+    /// `paso`: el nombre con el que queda en el historial de la foto (T084).
+    public func guardar(_ doc: any DocumentoMotor, foto: Int64, paso: String? = nil) throws {
+        var c: [String: Any] = ["frame": foto, "document": try objeto(doc)]
+        if let paso { c["step"] = paso }
+        _ = try pedir("save_edit", c)
     }
 
     /// El documento actual del fotograma, del esquema que sea.
@@ -248,5 +338,43 @@ public final class BibliotecaMotor: @unchecked Sendable {
     /// El documento con que empieza un fotograma sin versiones: el neutro, con la interpretación de su carrete si la comparte.
     public func documentoInicial(foto: Int64) throws -> DocumentoRevelado {
         try DocumentoRevelado(json: pedir("initial_document", ["frame": foto]))
+    }
+}
+
+/// Guardar en una foto que sigue la interpretación de su carrete (DT035, DT105).
+extension BibliotecaMotor {
+    private func interpretacion(_ json: String?) -> NSDictionary? {
+        json.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? NSDictionary }
+    }
+
+    private func suInterpretacion(_ doc: any DocumentoMotor) -> NSDictionary? {
+        interpretacion(doc.json())?["interpretation"] as? NSDictionary
+    }
+
+    /// Guarda un documento en la versión actual de una foto. Si ésta sigue la interpretación de su carrete y el documento trae
+    /// otra, antes deja de seguirla: el motor no la guarda en una que la sigue (DT023). Devuelve si la ha separado.
+    @discardableResult
+    public func guardarAparte(_ doc: any DocumentoMotor, en f: Foto, paso: String? = nil) throws -> Bool {
+        let v = try versiones(foto: f.id).first(where: \.current)
+        // Sin versiones, la primera seguirá al carrete si el documento trae la suya.
+        guard v?.follows_roll ?? true, let c = f.roll_id, let compartida = interpretacion(try interpretacionCompartida(carrete: c)),
+              suInterpretacion(doc) != compartida else {
+            try guardar(doc, foto: f.id, paso: paso)
+            return false
+        }
+        if let v { try seguirCarrete(version: v.id, false) }
+        do { try guardar(doc, foto: f.id, paso: paso) } catch {
+            if let v { _ = try? seguirCarrete(version: v.id, true) }
+            throw error
+        }
+        return true
+    }
+
+    /// Al deshacer lo que la separó: la versión actual vuelve a seguir a su carrete, si lo que tiene es justo lo suyo. Si el
+    /// carrete comparte ya otra interpretación, seguirla le cambiaría el aspecto: no la sigue, y devuelve `false`.
+    public func volverAlCarrete(_ f: Foto) throws -> Bool {
+        guard let v = try versiones(foto: f.id).first(where: \.current), let c = f.roll_id, let d = try documento(foto: f.id),
+              let compartida = interpretacion(try interpretacionCompartida(carrete: c)), suInterpretacion(d) == compartida else { return false }
+        return v.follows_roll ? true : try seguirCarrete(version: v.id, true).follows_roll
     }
 }

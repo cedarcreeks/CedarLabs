@@ -11,7 +11,7 @@
 //! «Estilo Double-X» (T045, DT074).
 
 use cedar_engine::{Error, Result};
-use lightcraft_develop::Preset;
+use lightcraft_develop::{Preset, ProcessVersion};
 
 use crate::Develop;
 
@@ -363,7 +363,7 @@ pub const PROPIOS: [PresetFabrica; 6] = [
         original: "Noritsu",
         grupo: "Lab",
         nombre: "Noritsu",
-        ajustes: r#"{"treatment": "color", "channel_mixer": {"red": {"red": 119.0, "green": -23.0, "blue": 4.0}, "green": {"red": 0.0, "green": 93.0, "blue": 7.0}, "blue": {"red": -6.0, "green": 37.0, "blue": 69.0}}, "curve": {"master": [{"x": 0.0, "y": 0.0}, {"x": 0.06, "y": 0.03}, {"x": 0.14, "y": 0.066}, {"x": 0.28, "y": 0.183}, {"x": 0.45, "y": 0.417}, {"x": 0.65, "y": 0.751}, {"x": 0.85, "y": 0.925}, {"x": 1.0, "y": 1.0}]}, "color": {"saturation": 6.0}, "mixer": {"yellow": {"hue": 32.0, "sat": 13.0}, "orange": {"hue": 26.0}, "aqua": {"hue": 2.0, "sat": 3.0}, "green": {"hue": -24.0}}}"#,
+        ajustes: r#"{"treatment": "color", "channel_mixer": {"red": {"red": 119.0, "green": -23.0, "blue": 4.0}, "green": {"red": 0.0, "green": 93.0, "blue": 7.0}, "blue": {"red": -6.0, "green": 37.0, "blue": 69.0}}, "curve": {"master": [{"x": 0.0, "y": 0.0}, {"x": 0.06, "y": 0.03}, {"x": 0.14, "y": 0.066}, {"x": 0.28, "y": 0.183}, {"x": 0.45, "y": 0.417}, {"x": 0.65, "y": 0.751}, {"x": 0.85, "y": 0.925}, {"x": 1.0, "y": 1.0}]}, "color": {"saturation": 7.0}, "mixer": {"orange": {"hue": 7.0, "lum": -2.0}, "yellow": {"hue": 14.0, "sat": 18.0, "lum": -2.0}, "green": {"hue": -14.0, "sat": 1.0, "lum": -2.0}, "aqua": {"hue": -4.0, "sat": 1.0, "lum": -1.0}}}"#,
     },
     PresetFabrica {
         id: "cl.tri-x",
@@ -391,15 +391,33 @@ pub const PROPIOS: [PresetFabrica; 6] = [
         original: "Wes Anderson look",
         grupo: "Style",
         nombre: "Wes Anderson",
-        ajustes: r#"{"treatment": "color", "curve": {"master": [{"x": 0, "y": 0.08}, {"x": 0.08, "y": 0.125}, {"x": 0.2, "y": 0.238}, {"x": 0.4, "y": 0.455}, {"x": 0.6, "y": 0.66}, {"x": 0.8, "y": 0.85}, {"x": 0.92, "y": 0.945}, {"x": 1, "y": 0.985}]}, "color": {"saturation": 19.0}, "grading": {"highlights": {"hue": 46, "sat": 8}, "midtones": {"hue": 46, "sat": 5}}, "grain": {"amount": 14, "size": 22, "roughness": 45}, "mixer": {"red": {"hue": 5.0, "sat": -8.0, "lum": -4.0}, "orange": {"hue": -9.0, "sat": -23.0, "lum": -4.0}, "yellow": {"hue": -15.0, "sat": 0.0, "lum": -15.0}, "green": {"hue": -24.0, "sat": -43.0, "lum": 11.0}, "aqua": {"hue": 7.0, "sat": 1.0, "lum": 3.0}, "blue": {"hue": -69.0, "sat": -24.0, "lum": 29.0}, "purple": {"hue": 7.0, "sat": -40.0, "lum": 25.0}, "magenta": {"hue": 51.0, "sat": -22.0, "lum": 31.0}}}"#,
+        ajustes: r#"{"treatment": "color", "curve": {"master": [{"x": 0, "y": 0.08}, {"x": 0.08, "y": 0.125}, {"x": 0.2, "y": 0.238}, {"x": 0.4, "y": 0.455}, {"x": 0.6, "y": 0.66}, {"x": 0.8, "y": 0.85}, {"x": 0.92, "y": 0.945}, {"x": 1, "y": 0.985}]}, "color": {"saturation": 9.0}, "grading": {"midtones": {"hue": 45.0, "sat": 5.0, "lum": 1.0}, "highlights": {"hue": 55.0, "sat": 34.0, "lum": 1.0}, "blending": 44.0, "balance": -76.0}, "grain": {"amount": 14, "size": 22, "roughness": 45}, "mixer": {"red": {"hue": 16.0, "sat": 25.0, "lum": 1.0}, "orange": {"hue": 1.0, "sat": -15.0, "lum": -1.0}, "yellow": {"hue": -1.0, "sat": 38.0, "lum": -17.0}, "green": {"hue": -17.0, "sat": -33.0, "lum": 4.0}, "aqua": {"hue": 2.0, "sat": 4.0, "lum": 4.0}, "blue": {"hue": -16.0, "sat": -22.0, "lum": -3.0}, "purple": {"hue": 20.0, "sat": -39.0, "lum": -8.0}, "magenta": {"hue": 74.0, "sat": -1.0, "lum": 29.0}}}"#,
     },
     PresetFabrica {
         id: "cl.eggers-color",
         original: "Eggers colour",
         grupo: "Style",
         nombre: "Eggers en color",
-        ajustes: r#"{"treatment": "color", "curve": {"master": [{"x": 0, "y": 0.03}, {"x": 0.08, "y": 0.092}, {"x": 0.2, "y": 0.205}, {"x": 0.4, "y": 0.392}, {"x": 0.6, "y": 0.586}, {"x": 0.8, "y": 0.765}, {"x": 0.92, "y": 0.86}, {"x": 1, "y": 0.915}]}, "color": {"saturation": -16.0, "vibrance": -13.0}, "grading": {"shadows": {"hue": 215, "sat": 6}, "midtones": {"hue": 210, "sat": 3}}, "grain": {"amount": 10, "size": 25, "roughness": 50}, "mixer": {"red": {"hue": 21.0, "sat": 10.0, "lum": 11.0}, "orange": {"hue": 1.0, "sat": 17.0, "lum": -16.0}, "yellow": {"hue": 37.0, "sat": 8.0, "lum": -68.0}, "green": {"hue": -5.0, "sat": -59.0, "lum": -6.0}, "aqua": {"hue": 0.0, "sat": -40.0, "lum": -4.0}, "blue": {"hue": -4.0, "sat": -50.0, "lum": -4.0}, "purple": {"hue": 0.0, "sat": -45.0, "lum": -4.0}, "magenta": {"hue": -7.0, "sat": -40.0, "lum": -4.0}}}"#,
+        ajustes: r#"{"treatment": "color", "curve": {"master": [{"x": 0, "y": 0.03}, {"x": 0.08, "y": 0.092}, {"x": 0.2, "y": 0.205}, {"x": 0.4, "y": 0.392}, {"x": 0.6, "y": 0.586}, {"x": 0.8, "y": 0.765}, {"x": 0.92, "y": 0.86}, {"x": 1, "y": 0.915}]}, "color": {"saturation": -21.0, "vibrance": 3.0}, "grading": {"shadows": {"hue": 233.0, "sat": 7.0, "lum": 0.0}, "midtones": {"hue": 229.0, "sat": 2.0, "lum": 1.0}, "blending": 5.0, "balance": 17.0}, "grain": {"amount": 10, "size": 25, "roughness": 50}, "mixer": {"red": {"hue": 17.0, "sat": 24.0, "lum": 8.0}, "orange": {"hue": 0.0, "sat": 44.0, "lum": -2.0}, "yellow": {"hue": 15.0, "sat": 3.0, "lum": -44.0}, "green": {"hue": -4.0, "sat": -61.0, "lum": -7.0}, "aqua": {"hue": 4.0, "sat": -59.0, "lum": -3.0}, "blue": {"hue": -1.0, "sat": -50.0, "lum": -20.0}, "purple": {"hue": -3.0, "sat": -54.0, "lum": -24.0}, "magenta": {"hue": -8.0, "sat": -49.0, "lum": -14.0}}}"#,
     },
+];
+
+/// Los de CedarLabs que mueven el mezclador o la gradación, como eran con el proceso 19: es lo que se pone en una foto guardada con un
+/// proceso anterior al 22, donde esos controles son otros. Los de [`PROPIOS`] están ajustados para dar ese mismo aspecto con el proceso
+/// de las fotos nuevas (T094, DT129).
+const PROPIOS_DE_ANTES: [(&str, &str); 3] = [
+    (
+        "cl.noritsu",
+        r#"{"treatment": "color", "channel_mixer": {"red": {"red": 119.0, "green": -23.0, "blue": 4.0}, "green": {"red": 0.0, "green": 93.0, "blue": 7.0}, "blue": {"red": -6.0, "green": 37.0, "blue": 69.0}}, "curve": {"master": [{"x": 0.0, "y": 0.0}, {"x": 0.06, "y": 0.03}, {"x": 0.14, "y": 0.066}, {"x": 0.28, "y": 0.183}, {"x": 0.45, "y": 0.417}, {"x": 0.65, "y": 0.751}, {"x": 0.85, "y": 0.925}, {"x": 1.0, "y": 1.0}]}, "color": {"saturation": 6.0}, "mixer": {"yellow": {"hue": 32.0, "sat": 13.0}, "orange": {"hue": 26.0}, "aqua": {"hue": 2.0, "sat": 3.0}, "green": {"hue": -24.0}}}"#,
+    ),
+    (
+        "cl.wes-anderson",
+        r#"{"treatment": "color", "curve": {"master": [{"x": 0, "y": 0.08}, {"x": 0.08, "y": 0.125}, {"x": 0.2, "y": 0.238}, {"x": 0.4, "y": 0.455}, {"x": 0.6, "y": 0.66}, {"x": 0.8, "y": 0.85}, {"x": 0.92, "y": 0.945}, {"x": 1, "y": 0.985}]}, "color": {"saturation": 19.0}, "grading": {"highlights": {"hue": 46, "sat": 8}, "midtones": {"hue": 46, "sat": 5}}, "grain": {"amount": 14, "size": 22, "roughness": 45}, "mixer": {"red": {"hue": 5.0, "sat": -8.0, "lum": -4.0}, "orange": {"hue": -9.0, "sat": -23.0, "lum": -4.0}, "yellow": {"hue": -15.0, "sat": 0.0, "lum": -15.0}, "green": {"hue": -24.0, "sat": -43.0, "lum": 11.0}, "aqua": {"hue": 7.0, "sat": 1.0, "lum": 3.0}, "blue": {"hue": -69.0, "sat": -24.0, "lum": 29.0}, "purple": {"hue": 7.0, "sat": -40.0, "lum": 25.0}, "magenta": {"hue": 51.0, "sat": -22.0, "lum": 31.0}}}"#,
+    ),
+    (
+        "cl.eggers-color",
+        r#"{"treatment": "color", "curve": {"master": [{"x": 0, "y": 0.03}, {"x": 0.08, "y": 0.092}, {"x": 0.2, "y": 0.205}, {"x": 0.4, "y": 0.392}, {"x": 0.6, "y": 0.586}, {"x": 0.8, "y": 0.765}, {"x": 0.92, "y": 0.86}, {"x": 1, "y": 0.915}]}, "color": {"saturation": -16.0, "vibrance": -13.0}, "grading": {"shadows": {"hue": 215, "sat": 6}, "midtones": {"hue": 210, "sat": 3}}, "grain": {"amount": 10, "size": 25, "roughness": 50}, "mixer": {"red": {"hue": 21.0, "sat": 10.0, "lum": 11.0}, "orange": {"hue": 1.0, "sat": 17.0, "lum": -16.0}, "yellow": {"hue": 37.0, "sat": 8.0, "lum": -68.0}, "green": {"hue": -5.0, "sat": -59.0, "lum": -6.0}, "aqua": {"hue": 0.0, "sat": -40.0, "lum": -4.0}, "blue": {"hue": -4.0, "sat": -50.0, "lum": -4.0}, "purple": {"hue": 0.0, "sat": -45.0, "lum": -4.0}, "magenta": {"hue": -7.0, "sat": -40.0, "lum": -4.0}}}"#,
+    ),
 ];
 
 /// Todos los presets de fábrica, en el orden de la app: los de Lightcraft y, detrás, los de CedarLabs.
@@ -412,9 +430,19 @@ pub fn preset(id: &str) -> Option<&'static PresetFabrica> {
     todos().find(|p| p.id == id)
 }
 
-/// Los ajustes parciales de un preset de fábrica.
+/// Los ajustes parciales de un preset de fábrica, para una foto nueva.
 pub fn ajustes_de(p: &PresetFabrica) -> Result<serde_json::Value> {
-    serde_json::from_str(p.ajustes).map_err(|e| Error::Internal(format!("los ajustes del preset «{}»: {e}", p.id)))
+    leer_ajustes(p, p.ajustes)
+}
+
+/// Los ajustes parciales de un preset de fábrica para una foto guardada con el proceso `de`.
+pub fn ajustes_para(p: &PresetFabrica, de: ProcessVersion) -> Result<serde_json::Value> {
+    let antes = PROPIOS_DE_ANTES.iter().find(|(id, _)| *id == p.id && de.process() < lightcraft_pipeline::REVISED_V18);
+    leer_ajustes(p, antes.map_or(p.ajustes, |(_, a)| a))
+}
+
+fn leer_ajustes(p: &PresetFabrica, ajustes: &str) -> Result<serde_json::Value> {
+    serde_json::from_str(ajustes).map_err(|e| Error::Internal(format!("los ajustes del preset «{}»: {e}", p.id)))
 }
 
 /// Los grupos del revelado que un preset puede tocar.
@@ -455,7 +483,7 @@ impl Develop {
     /// componer. La interpretación no cambia. Un id desconocido o una cantidad fuera de 0–200 es un error.
     pub fn with_preset(&self, id: &str, cantidad: f64) -> Result<Develop> {
         let p = preset(id).ok_or_else(|| Error::InvalidEdit(format!("preset desconocido «{id}»")))?;
-        self.con_parciales(p.id, ajustes_de(p)?, cantidad)
+        self.con_parciales(p.id, ajustes_para(p, self.develop.process)?, cantidad)
     }
 
     /// Como [`Self::with_preset`], con unos ajustes parciales de fuera (un preset de Lightroom, T047). Sólo se aceptan los
@@ -476,8 +504,16 @@ impl Develop {
         // Lightcraft no mira el nombre, el grupo ni la marca para componer: sólo los ajustes y la cantidad.
         let lc =
             Preset { id: id.into(), name: id.into(), group: String::new(), settings, favorite: false, builtin: true };
-        let d = Develop { develop: lc.apply_on(&self.develop, &self.develop, cantidad / 100.0), ..self.clone() };
-        d.validate()?;
-        Ok(d)
+        // Al 0 % no cambia nada. Lightcraft 0.24 escribe ya el tono del preset en las ruedas sin saturación: no se ve, pero la foto
+        // saldría «tocada» (T073).
+        if cantidad == 0.0 {
+            return Ok(self.clone());
+        }
+        let poner = |d: &Develop| {
+            let d = Develop { develop: lc.apply_on(&d.develop, &d.develop, cantidad / 100.0), ..d.clone() };
+            d.validate()?;
+            Ok(d)
+        };
+        self.sobre_lo_visible(&[], poner, |d| d)
     }
 }

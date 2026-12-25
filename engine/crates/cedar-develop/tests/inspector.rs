@@ -7,7 +7,7 @@ mod lightcraft;
 #[path = "comun/prueba.rs"]
 mod prueba;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 
 use cedar_develop::inspector::{self, Depende, Escala, OCULTOS, PERFILES, SECCIONES};
@@ -63,6 +63,11 @@ fn con_dependencia(base: &Develop, de: Depende) -> Develop {
             d
         }
         Depende::Avanzado => base.with_negative_advanced(true).unwrap(),
+        Depende::AvanzadoY(id, v) => {
+            let mut d = base.with_negative_advanced(true).unwrap();
+            d.set(id, v).unwrap();
+            d
+        }
         // Uno que mueve también un negativo B/N (gris): baja el contraste y abre las sombras.
         Depende::Perfil => base.with_profile("lc.neutral").unwrap(),
         Depende::BlancoYNegro => base.with_bw(true).unwrap(),
@@ -126,6 +131,12 @@ fn c1_cada_control_que_se_enseña_mueve_la_imagen() {
                     if vista(&s, &solo) != b {
                         fallos.push(format!("{}: {} mueve la vista sin su dependencia: sobra", m.as_str(), f.id));
                     }
+                    // Una doble hace falta entera: en «Avanzado» y sin el otro control, tampoco se mueve nada.
+                    if let Some((Depende::AvanzadoY(..), _)) = f.depende
+                        && vista(&s, &solo.with_negative_advanced(true).unwrap()) != b
+                    {
+                        fallos.push(format!("{}: {} mueve la vista con sólo «Avanzado»", m.as_str(), f.id));
+                    }
                 }
             }
         }
@@ -134,8 +145,9 @@ fn c1_cada_control_que_se_enseña_mueve_la_imagen() {
     // Lo que se enseña con cada material, contado (si cambia, se mira por qué): de los 148 del motor, 28 ocultos en todo
     // (`OCULTOS` y los 13 de la conversión fuera del negativo); en B/N, además, los 62 que sólo mueven color (con las 8
     // bandas de la mezcla B/N), y entran los 10 de su conversión. (G4, DT048: +7, los de «Geometría», antes ocultos.) En
-    // un negativo color (B1), los del digital y los 13 de su conversión (con temperatura, tinte y saturación).
-    let esperado = [("digital", 120), ("negative_bw", 68), ("negative_colour", 133), ("positive_colour", 120)];
+    // un negativo color (B1), los del digital y los 13 de su conversión (con temperatura, tinte y saturación). (T095: +11, las
+    // caídas en los dos negativos y los nueve del virado de la copia en el de color.)
+    let esperado = [("digital", 120), ("negative_bw", 70), ("negative_colour", 144), ("positive_colour", 120)];
     assert_eq!(vistos, esperado.into_iter().collect(), "{vistos:?}");
 }
 
@@ -171,7 +183,8 @@ fn c2_la_tabla_es_coherente_con_el_motor() {
     let mut ids: Vec<&str> = SECCIONES.iter().flat_map(|s| s.fichas.iter().map(|f| f.id)).collect();
     for id in &ids {
         assert!(controls::find(id).is_some(), "{id}: no es un control del motor");
-        if let Some((Depende::Control(dep, v), _)) = inspector::ficha(id).unwrap().depende {
+        if let Some((Depende::Control(dep, v) | Depende::AvanzadoY(dep, v), _)) = inspector::ficha(id).unwrap().depende
+        {
             let c = controls::find(dep).unwrap_or_else(|| panic!("{id}: su dependencia {dep} no existe"));
             assert!(v != c.default && (c.min..=c.max).contains(&v), "{id}: {dep} = {v} no activa nada");
         }
@@ -259,7 +272,15 @@ fn el_inspector_en_json() {
     // B1: el negativo color, con su conversión entera y la mezcla B/N del tratamiento (su positivo tiene color).
     let nc: serde_json::Value = serde_json::from_str(&inspector::inspector_json(Material::NegativeColour)).unwrap();
     assert_eq!((nc[0]["id"].as_str(), nc[0]["interpretacion"].as_bool()), (Some("negativo"), Some(true)));
-    assert_eq!((nc[1]["id"].as_str(), nc[1]["tratamiento"].as_bool()), (Some("perfil"), Some(true)));
+    // T095: el virado de la copia, con la conversión y sólo aquí.
+    assert_eq!((nc[1]["id"].as_str(), nc[1]["interpretacion"].as_bool()), (Some("copia"), Some(true)));
+    let tono = control(&nc, "negative.shadowHue").unwrap();
+    assert_eq!(
+        (&tono["depende"]["avanzado"], &tono["depende"]["control"]),
+        (&serde_json::json!(true), &serde_json::json!("negative.shadowAmount"))
+    );
+    assert!(control(&bn, "negative.shadowHue").is_none() && control(&bn, "negative.shadowRolloff").is_some());
+    assert_eq!((nc[2]["id"].as_str(), nc[2]["tratamiento"].as_bool()), (Some("perfil"), Some(true)));
     for id in ["negative.temp", "negative.tint", "negative.saturation", "negative.exposure", "bw.red"] {
         assert!(control(&nc, id).is_some(), "{id} en un negativo color");
     }
@@ -443,14 +464,24 @@ fn d6_que_es_blanco_y_negro() {
 }
 
 /// D6: en blanco y negro, lo marcado «sólo en color» no se ve con la mezcla B/N a cero y sí con una mezcla; lo no marcado
-/// se ve con la mezcla a cero. «Se ve» en alguna de las dos imágenes con color: un control puede no verse en una sola.
+/// se ve con la mezcla a cero. «Se ve» en alguna de las dos imágenes con color: un control puede no verse en una sola. Con el proceso de
+/// las fotos nuevas, además, lo marcado «nunca» no se ve ni con mezcla (T094).
 #[test]
 fn d6_en_blanco_y_negro_cada_control_esta_bien_marcado() {
+    marcas_en_bn(lightcraft_develop::Process::V19.version());
+    marcas_en_bn(cedar_develop::PROCESO);
+}
+
+fn marcas_en_bn(proceso: lightcraft_develop::ProcessVersion) {
     let mezcla = [60.0, -40.0, 30.0, -60.0, 50.0, -30.0, 40.0, -50.0];
     let bandas = ["bw.red", "bw.orange", "bw.yellow", "bw.green", "bw.aqua", "bw.blue", "bw.purple", "bw.magenta"];
     let mut mueve: BTreeMap<&str, [bool; 2]> = BTreeMap::new();
-    for (m, s, base) in materiales().into_iter().filter(|(m, _, _)| *m != Material::NegativeBw) {
+    let mut mezclador = BTreeSet::new();
+    for (m, s, mut base) in materiales().into_iter().filter(|(m, _, _)| *m != Material::NegativeBw) {
+        base.develop.process = proceso;
         let cero = base.with_bw(true).unwrap();
+        let aspecto: serde_json::Value = serde_json::from_str(&cero.look_json()).unwrap();
+        mezclador.insert(aspecto["mezcladorEnBn"].as_bool().unwrap());
         let mut con = cero.clone();
         for (id, v) in bandas.iter().zip(mezcla) {
             con.set(id, v).unwrap();
@@ -473,6 +504,12 @@ fn d6_en_blanco_y_negro_cada_control_esta_bien_marcado() {
     }
     let mut fallos = vec![];
     for (id, [a_cero, con_mezcla]) in &mueve {
+        if inspector::nunca_en_bn(id).is_some() && !mezclador.contains(&true) {
+            if *a_cero || *con_mezcla {
+                fallos.push(format!("{id}: «nunca en B/N», y mueve {a_cero} a cero y {con_mezcla} con mezcla"));
+            }
+            continue;
+        }
         let marcado = inspector::solo_color(id).is_some();
         if marcado && (*a_cero || !con_mezcla) {
             fallos.push(format!("{id}: «sólo en color», y en B/N mueve {a_cero} a cero y {con_mezcla} con mezcla"));
@@ -481,6 +518,8 @@ fn d6_en_blanco_y_negro_cada_control_esta_bien_marcado() {
             fallos.push(format!("{id}: en B/N con la mezcla a cero no mueve nada y no está marcado"));
         }
     }
-    assert!(fallos.is_empty(), "{} fallos:\n{}", fallos.len(), fallos.join("\n"));
+    assert!(fallos.is_empty(), "{proceso:?}: {} fallos:\n{}", fallos.len(), fallos.join("\n"));
+    assert_eq!(mezclador.len(), 1);
+    assert_eq!(mueve.keys().filter(|id| inspector::nunca_en_bn(id).is_some()).count(), 24, "los del mezclador");
     assert_eq!(mueve.keys().filter(|id| inspector::solo_color(id).is_some()).count(), 27, "los marcados, contados");
 }

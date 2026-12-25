@@ -36,8 +36,10 @@ const MASCARA_ROJO_VERDE: f64 = 1.5;
 const MONTURA: f64 = 0.0015;
 /// La luz más pequeña que se distingue.
 const LUZ_MINIMA: f64 = 1e-6;
+/// En blanco y negro, más luz que ésta es que no hay película delante.
+const DESNUDA: f64 = 0.7;
 /// Por debajo de esta densidad sobre la base no hay imagen: es el pie de la curva.
-const SIN_IMAGEN: f64 = 0.05;
+pub(crate) const SIN_IMAGEN: f64 = 0.05;
 /// La parte de la foto que se deja fuera a cada extremo al buscar su negro y su blanco: la de la medida de Lightcraft.
 const EXTREMO: f64 = 0.003;
 
@@ -111,7 +113,7 @@ impl Linea {
     }
 }
 
-fn densidad(luz: f64, base: f64) -> f64 {
+pub(crate) fn densidad(luz: f64, base: f64) -> f64 {
     (base.max(LUZ_MINIMA) / luz.max(LUZ_MINIMA)).log10()
 }
 
@@ -176,6 +178,50 @@ fn base(px: &[[f64; 3]], w: usize, h: usize) -> Option<[f64; 3]> {
 /// lo más claro y liso es una sombra de la propia foto, y pasaría por base sin serlo.
 fn base_del_borde(px: &[[f64; 3]], w: usize, h: usize) -> Option<[f64; 3]> {
     base(px, w, h).filter(|b| lados(px, w, h).iter().flatten().any(|l| l.es(*b)))
+}
+
+/// La base de un negativo color, leída en las líneas del borde que son película sin exponer de punta a punta: vale con menos borde que
+/// [`base`], que pide losetas enteras (T097).
+pub(crate) fn base_de_lineas(px: &[[f64; 3]], w: usize, h: usize) -> Option<[f64; 3]> {
+    let lados = lados(px, w, h);
+    mas_clara(lados.iter().flatten().filter(|l| naranja(l.luz) && densidad(l.oscuro, l.claro) <= LISA).collect())
+}
+
+/// La base de un negativo en blanco y negro (T086). No tiene color que la delate: es lo más claro del borde que es liso de punta a
+/// punta y no es la luz desnuda. En seis escaneos de una película (24-dic), la base deja pasar de 0,38 a 0,41 de la luz y la luz
+/// desnuda sale a 0,94.
+pub(crate) fn base_bn(px: &[[f64; 3]], w: usize, h: usize) -> Option<[f64; 3]> {
+    let lisa =
+        |l: &&Linea| densidad(l.oscuro, l.claro) <= LISA && l.luz[1] > MONTURA && l.luz[1] < DESNUDA && !naranja(l.luz);
+    let lados = lados(px, w, h);
+    mas_clara(lados.iter().flatten().filter(lisa).collect())
+}
+
+/// El color de las más claras de unas líneas de película sin exponer.
+fn mas_clara(lisas: Vec<&Linea>) -> Option<[f64; 3]> {
+    let tope = lisas.iter().map(|l| l.luz[1]).fold(0.0, f64::max);
+    let cerca: Vec<&&Linea> = lisas.iter().filter(|l| densidad(l.luz[1], tope) <= 0.02).collect();
+    // Una línea suelta puede ser el filo entre la montura y la luz; la película sin exponer ocupa un trozo.
+    if cerca.len() < 3 {
+        return None;
+    }
+    Some([0, 1, 2].map(|c| {
+        let mut s: Vec<f64> = cerca.iter().map(|l| l.luz[c]).collect();
+        s.sort_unstable_by(f64::total_cmp);
+        s[s.len() / 2]
+    }))
+}
+
+/// La base de un negativo en blanco y negro, si es más clara que todo lo que hay de película en `recorte`: si no, lo que parecía
+/// el borde era una parte lisa de la foto.
+pub(crate) fn base_bn_de(entero: &Rgb32f, recorte: &Rgb32f) -> Option<[f64; 3]> {
+    let base = base_bn(&puntos(entero), entero.width, entero.height)?;
+    let mut verde: Vec<f64> = puntos(recorte).iter().map(|p| p[1]).filter(|v| *v < DESNUDA).collect();
+    if verde.is_empty() {
+        return None;
+    }
+    let k = ((verde.len() - 1) as f64 * 0.999) as usize;
+    (densidad(*verde.select_nth_unstable_by(k, f64::total_cmp).1, base[1]) >= -0.05).then_some(base)
 }
 
 /// Con el color de la máscara de un negativo color, y que no es la montura.

@@ -17,6 +17,9 @@ public actor Revelador {
 
     public init(sesion: SesionMotor) { self.sesion = sesion }
 
+    /// Lo que se ve en vez de la foto tal cual: dónde llega una máscara, en rojo (T069), o un color cogido, con lo demás en gris (T081).
+    public enum LoDeEncima: Equatable, Sendable { case mascara(Int64, ColorMascara), alcance(Int), control(String), motas(Int) }
+
     public struct Resultado: @unchecked Sendable {
         public let imagen: CGImage
         public let generacion: Int
@@ -35,9 +38,10 @@ public actor Revelador {
     /// a un hilo del sistema pasan dentro de esta llamada, sin esperar a ningún actor ni al hilo principal. Antes salía de
     /// una tarea del hilo principal y esperaba a que SwiftUI acabara de redibujar el inspector tras el cambio del documento:
     /// ~13,7 ms de cada vista de 12 MP (medido en el guion de A8). Devuelve `nil` si una petición posterior la dejó vieja.
-    /// Con `sinRecorte`, la vista de la herramienta de recorte (la foto entera sin recortar; sólo el revelado de 0.2).
+    /// Con `sinRecorte`, la vista de la herramienta de recorte (la foto entera sin recortar; sólo el revelado de 0.2); con
+    /// `encima`, una máscara en rojo o lo que alcanza un color cogido.
     public nonisolated func pedirVista(_ doc: any DocumentoMotor, ladoMayor: Int, bits: Int = 8, marcaRecorte: Bool = false,
-                                       sinRecorte: Bool = false) -> Task<Resultado?, Error>
+                                       sinRecorte: Bool = false, encima: LoDeEncima? = nil) -> Task<Resultado?, Error>
     {
         let c = Cancelacion()
         let mia = estado.withLock { e in
@@ -54,6 +58,13 @@ public actor Revelador {
                 let img: CGImage
                 if sinRecorte, let d = Revelador.revelado(doc) {
                     img = try sesion.revelarSinRecorte(d, ladoMayor: ladoMayor, cancelacion: c, paraPantalla: true)
+                } else if let e = encima, let d = Revelador.revelado(doc) {
+                    switch e {
+                    case .mascara(let id, let color): img = try sesion.revelarConMascara(d, mascara: id, color: color, ladoMayor: ladoMayor, cancelacion: c, paraPantalla: true)
+                    case .alcance(let i): img = try sesion.revelarAlcance(d, punto: i, ladoMayor: ladoMayor, cancelacion: c, paraPantalla: true)
+                    case .control(let id): img = try sesion.revelarControl(d, control: id, ladoMayor: ladoMayor, cancelacion: c, paraPantalla: true)
+                    case .motas(let n): img = try sesion.revelarMotas(d, sensibilidad: n, ladoMayor: ladoMayor, cancelacion: c, paraPantalla: true)
+                    }
                 } else {
                     img = try sesion.revelar(doc, ladoMayor: ladoMayor, bits: bits, marcaRecorte: marcaRecorte, cancelacion: c,
                                              paraPantalla: true)

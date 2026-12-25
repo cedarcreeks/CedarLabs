@@ -8,7 +8,7 @@ import Foundation
 extension Guion {
     /// Un arrastre de verdad en el visor: pulsar en el primer punto, arrastrar por los demás y soltar en el último, en
     /// coordenadas del lienzo; los eventos van a la ventana, que los entrega a la vista de debajo. Si no puede, dice por qué.
-    func arrastrarEnVisor(_ puntos: [CGPoint], flags: NSEvent.ModifierFlags = []) -> String? {
+    func arrastrarEnVisor(_ puntos: [CGPoint], flags: NSEvent.ModifierFlags = [], porLaApp: Bool = false) -> String? {
         guard let w = ventanaApp, let l = lienzo(), puntos.count >= 2 else { return "sin ventana o sin lienzo" }
         if let fuera = puntos.first(where: { !l.visibleRect.contains($0) }) { return "\(fuera) fuera de lo visible \(l.visibleRect)" }
         if let encima = w.contentView?.hitTest(l.convert(puntos[0], to: nil)), encima !== l {
@@ -22,7 +22,8 @@ extension Guion {
                                              timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
                                              context: nil, eventNumber: 0, clickCount: 1, pressure: tipo == .leftMouseUp ? 0 : 1)
             else { return "sin evento" }
-            w.sendEvent(e)
+            // Por la aplicación pasa además por quien vigila los clics (`vigilarClics`); por la ventana, no.
+            if porLaApp { NSApp.sendEvent(e) } else { w.sendEvent(e) }
         }
         return nil
     }
@@ -55,10 +56,117 @@ extension Guion {
         let anguloFinal: Double = m.vistaRecorte?.angulo ?? .nan
         exige(anguloFinal == -20, "G3: girar 20° en el sentido de las agujas dejó \(anguloFinal)°, no −20°")
         await capturar("09_recorte")
+        await letrerosT030(m)
         pasos += await teclasG3(m)
         let exportada = await cerrarG3(m)
         await deshacerG3(m, pasos: pasos, antes: antes)
+        await proporcionRecordadaT030(m)
+        await asasConTecladoT030(m, p3)
         paso("recorte_g3", ["segundos": Date().timeIntervalSince(tg), "gestos": resultados, "pasos": pasos, "exportada": exportada])
+    }
+
+    /// T030: a mitad de arrastrar una esquina se lee el tamaño junto al puntero, y a mitad de girar, el ángulo; al soltar, nada.
+    /// El cursor, sin pulsar: la mano dentro del recorte y la cruz con ⌘. Deshace sus dos pasos.
+    private func letrerosT030(_ m: Modelo) async {
+        guard let w = ventanaApp, let l = lienzo(), let v = m.vistaRecorte else {
+            exige(false, "T030: sin ventana, sin lienzo o sin recorte")
+            return
+        }
+        let antes = m.documento, tam = l.bounds.size, c = v.centro(en: tam), asa = v.asas(en: tam)[2]
+        func raton(_ tipo: NSEvent.EventType, _ p: CGPoint, _ flags: NSEvent.ModifierFlags = []) -> NSEvent? {
+            NSEvent.mouseEvent(with: tipo, location: l.convert(p, to: nil), modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                               windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: tipo == .leftMouseUp ? 0 : 1)
+        }
+        for (flags, cursor, nombre) in [([], NSCursor.openHand, "la mano"), (.command, .crosshair, "la cruz")] as [(NSEvent.ModifierFlags, NSCursor, String)] {
+            if let e = raton(.mouseMoved, c, flags) { l.mouseMoved(with: e) }
+            exige(NSCursor.current == cursor, "T030: dentro del recorte el cursor no es \(nombre)")
+        }
+        // Hacia dentro y poco, para no salirse de la foto; girar, desde encima del recorte.
+        let fuera = CGPoint(x: c.x, y: max(v.esquinas(en: tam).map(\.y).min() ?? 0, 0) / 2)
+        for (nombre, de, a) in [("tamano", asa, CGPoint(x: asa.x + (c.x - asa.x) * 0.2, y: asa.y + (c.y - asa.y) * 0.2)),
+                                ("angulo", fuera, CGPoint(x: fuera.x + 0.06 * tam.width, y: fuera.y))] {
+            if let e = raton(.leftMouseDown, de) { w.sendEvent(e) }
+            exige(m.letreroRecorte == nil, "T030, \(nombre): hay letrero antes de arrastrar")
+            for f in [0.5, 1.0] {
+                if let e = raton(.leftMouseDragged, CGPoint(x: de.x + (a.x - de.x) * f, y: de.y + (a.y - de.y) * f)) { w.sendEvent(e) }
+            }
+            let esperado = nombre == "tamano" ? m.vistaRecorte?.textoTamano : m.vistaRecorte.map { GiroRecorte.texto($0.angulo) }
+            exige(m.letreroRecorte != nil && m.letreroRecorte == esperado, "T030, \(nombre): «\(m.letreroRecorte ?? "nada")», no «\(esperado ?? "nada")»")
+            exige(await esperar(tope: 3) { l.recorte?.dibujo.letrero == esperado } != nil, "T030, \(nombre): el letrero no llegó al visor")
+            exige(l.punteroRecorte == a || hypot((l.punteroRecorte?.x ?? -9) - a.x, (l.punteroRecorte?.y ?? -9) - a.y) < 1, "T030, \(nombre): el letrero no está junto al puntero")
+            await capturar("09_letrero_\(nombre)")
+            if let e = raton(.leftMouseUp, a) { w.sendEvent(e) }
+            await finDeEvento("letrero \(nombre)")
+            exige(m.letreroRecorte == nil && l.punteroRecorte == nil, "T030, \(nombre): el letrero sigue después de soltar")
+        }
+        for k in 0..<2 {
+            undo?.undo()
+            await finDeEvento("deshacer T030 \(k)")
+        }
+        exige(m.documento == antes, "T030: deshacer los dos arrastres no devolvió el documento de antes")
+    }
+
+    /// T030 (DT093): la proporción elegida en una foto espera como recuadro en la siguiente sin recortar. Se ve sin tocar el
+    /// documento; el primer arrastre parte de ella y es un paso; Intro la aplica; R cierra sin aplicarla; «Restablecer» la olvida.
+    private func proporcionRecordadaT030(_ m: Modelo) async {
+        guard let w = ventanaApp, let r = m.revelado, let i = m.info else {
+            exige(false, "DT093: sin ventana o sin revelado")
+            return
+        }
+        let antes = m.documento
+        exige(m.vistaRecorte?.intacto == true && !m.herramientaRecorte, "DT093: la foto de partida ya está recortada o la herramienta, abierta")
+        m.proporcionRecordada = nil
+        m.ordenRecorte("crop.aspect", ["aspect": "1.19x1"], nombre: "Proporción")
+        await finDeEvento("DT093, elegir")
+        undo?.undo()
+        await finDeEvento("DT093, deshacer")
+        let esperado = try? r.sugiriendo(.medida([1.19, 1]), ancho: i.width, alto: i.height)?.vistaRecorte(ancho: i.width, alto: i.height)
+        exige(m.documento == antes && m.vistaRecorte?.intacto == true, "DT093: con la herramienta cerrada, la foto no sale entera")
+        // Abrir: el recuadro se ve y el documento no cambia; R la cierra sin aplicarlo.
+        tecla("r", 15, w)
+        exige(await esperar(tope: 5) { m.herramientaRecorte && self.lienzo()?.recorte?.dibujo.vista == esperado } != nil && esperado != nil,
+              "DT093: al abrir, el recuadro es \(Guion.describir(m.vistaRecorte)), no \(Guion.describir(esperado))")
+        exige(m.documento == antes, "DT093: abrir la herramienta cambió el documento")
+        await capturar("09_proporcion_recordada")
+        // La foto entera cabe en el visor (en la primera captura asomaba la barra de desplazamiento).
+        let l0 = lienzo(), sv0 = l0?.enclosingScrollView
+        let ancha = (l0?.frame.width ?? 0) * (sv0?.magnification ?? 0), clip = sv0?.contentView.frame.width ?? -1
+        exige(ancha <= clip + 0.5, "DT093: la foto mide \(ancha) de ancho en pantalla y el visor \(clip)")
+        tecla("r", 15, w)
+        exige(await esperar(tope: 5) { !m.herramientaRecorte } != nil && m.documento == antes, "DT093: cerrar con R aplicó el recuadro")
+        // El primer arrastre parte del recuadro: el resultado es el de Lightcraft desde él, con su proporción, en un paso.
+        tecla("r", 15, w)
+        _ = await esperar(tope: 5) { self.lienzo()?.recorte?.dibujo.vista == esperado }
+        if let l = lienzo(), let v = m.vistaRecorte, let base = m.recorteSugerido {
+            let de = v.asas(en: l.bounds.size)[2], a = CGPoint(x: de.x - 0.2 * l.bounds.width, y: de.y - 0.2 * l.bounds.height), puntos = Guion.trayecto(de, a)
+            let dara = Guion.arrastreLightcraft(base, v, asa: 2, puntos, tam: l.bounds.size, ancho: i.width, alto: i.height)
+            if let e = arrastrarEnVisor(puntos) { exige(false, "DT093: \(e)") }
+            await finDeEvento("DT093, arrastrar")
+            let q = m.vistaRecorte?.recortado ?? [0, 1]
+            exige(dara != nil && m.vistaRecorte.map { Guion.casi($0.rect, dara!.rect) } == true, "DT093: el arrastre dejó \(Guion.describir(m.vistaRecorte)), no \(Guion.describir(dara))")
+            exige(abs(q[0] / q[1] - 1.19) < 0.01 && m.documento != antes, "DT093: el recorte arrastrado mide \(q)")
+            undo?.undo()
+            await finDeEvento("DT093, deshacer el arrastre")
+            exige(m.documento == antes && m.recorteSugerido != nil, "DT093: un deshacer no devuelve la foto sin recortar con su recuadro")
+        } else { exige(false, "DT093: sin recuadro del que arrastrar") }
+        // Intro lo aplica y cierra.
+        tecla("\r", 36, w)
+        exige(await esperar(tope: 5) { !m.herramientaRecorte } != nil && m.vistaRecorte == esperado && m.documento != antes, "DT093: Intro no dejó el recuadro")
+        await finDeEvento("DT093, Intro")
+        undo?.undo()
+        await finDeEvento("DT093, deshacer Intro")
+        // Quitar el candado o restablecer la olvidan sin tocar la foto.
+        for (nombre, orden, p) in [("candado", "crop.aspect", ["aspect": "toggle"]), ("restablecer", "crop.reset", [:])] as [(String, String, [String: Any])] {
+            m.proporcionRecordada = .medida([1.19, 1])
+            m.herramientaRecorte = true
+            exige(m.recorteSugerido != nil, "DT093, \(nombre): no hay recuadro")
+            m.ordenRecorte(orden, p, nombre: nombre)
+            exige(m.proporcionRecordada == nil && m.recorteSugerido == nil && m.documento == antes, "DT093, \(nombre): no la olvida o toca la foto")
+            m.recorteHecho()
+            exige(m.documento == antes, "DT093, \(nombre): Intro recorta después")
+        }
+        exige(m.documento == antes, "DT093: el documento no quedó como estaba")
+        paso("proporcion_recordada_dt093", ["recuadro": Guion.describir(esperado), "foto_en_pantalla": ancha, "visor": clip])
     }
 
     /// Un gesto planeado: su nombre de deshacer, los puntos del arrastre en el lienzo y lo que tiene que dejar según
@@ -323,7 +431,7 @@ extension Guion {
         return true
     }
 
-    private static func describir(_ v: VistaRecorte?) -> String {
+    static func describir(_ v: VistaRecorte?) -> String {
         guard let v else { return "-" }
         let r: [String] = v.rect.map { String(format: "%.4f", $0) }
         return "\(r) \(v.angulo)°"

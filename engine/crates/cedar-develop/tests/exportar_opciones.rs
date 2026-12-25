@@ -151,6 +151,7 @@ fn las_opciones_en_json_son_las_de_lightcraft() {
             sharpen_amount: SharpenAmount::High,
             metadata: MetadataPolicy::AllExceptCamera,
             remove_location: true,
+            gray_if_neutral: false,
             rights: None,
         }
     );

@@ -15,9 +15,10 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use cedar_engine::codec::ExportFormat;
 use cedar_engine::pipeline::{Encoded, ExportReport};
-use cedar_engine::{Error, Result};
+use cedar_engine::{CARACTER_NO_ADMITIDO, Error, Result, motivo};
 use serde::{Deserialize, Serialize};
 
+use crate::datos::Datos;
 use crate::nombres::{DestinationMode, Facts, Naming, local_civil, subfolder_for};
 use crate::receta::ExportSettings;
 use crate::{Document, Session};
@@ -89,6 +90,8 @@ pub struct Film {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BatchExtras<'a> {
     pub films: &'a [Film],
+    /// Lo que se ha escrito a mano de cada foto, en su orden (vacío, de ninguna; T018).
+    pub datos: &'a [Datos],
     pub now: Option<&'a str>,
 }
 
@@ -157,7 +160,7 @@ pub fn export_batch_with(
         if b.dir.as_os_str().is_empty() {
             return Err(Error::InvalidEdit("el lote va a una carpeta y no se dio ninguna".into()));
         }
-        std::fs::create_dir_all(b.dir).map_err(|e| Error::Io(format!("{}: {e}", b.dir.display())))?;
+        std::fs::create_dir_all(b.dir).map_err(|e| Error::Io(format!("{}: {}", b.dir.display(), motivo(&e))))?;
     }
     // La hora del lote se lee una vez: todo el lote va a la misma carpeta con fecha.
     let now = x.now.map_or_else(|| local_civil(std::time::SystemTime::now()), str::to_string);
@@ -165,14 +168,25 @@ pub fn export_batch_with(
     let originals: Vec<&Path> =
         b.items.iter().map(|i| i.source.as_path()).chain(b.protect.iter().map(PathBuf::as_path)).collect();
     let mut placer = Placer::new(b.dir, b.conflict, Disk::native(), &originals);
+    // La carpeta del lote, que estaba al empezar, ya no está (se quitó el disco): no se hace otra, y las que quedan no se revelan.
+    let ida = AtomicBool::new(false);
+    let se_fue = |i: usize| {
+        let nombre = b.items[i].source.file_name().unwrap_or_default().to_string_lossy();
+        Error::Io(format!("{nombre}: la carpeta «{}» ya no está", b.dir.display()))
+    };
     let job_foto = |i: usize| -> Result<(Encoded, Facts)> {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
+        if ida.load(Ordering::Relaxed) {
+            return Err(se_fue(i));
+        }
         let it = &b.items[i];
         let session = Session::open(&it.source)?;
         let mut f = Facts::of_path(&it.source);
-        session.metadatos().para_nombres(&mut f);
+        let sin = Datos::default();
+        let datos = x.datos.get(i).unwrap_or(&sin);
+        session.metadatos().con(datos).para_nombres(&mut f);
         if f.date.is_empty() {
             // Sin fecha de la toma, la de su última modificación en la hora local, como fecha Lightcraft al importar.
             f.date = std::fs::metadata(&it.source).and_then(|m| m.modified()).map(local_civil).unwrap_or_default();
@@ -182,7 +196,7 @@ pub fn export_batch_with(
             f.frame = film.frame;
             f.emulsion = film.emulsion.clone();
         }
-        let e = session.encode_with_options(&it.document, s.format, s.space, &s.options, None, cancel)?;
+        let e = session.encode_with_datos(&it.document, s.format, s.space, &s.options, datos, None, cancel)?;
         Ok((e, f))
     };
     // Cada foto, en el pool de fondo (T037, §18.2): su render reparte las filas allí, con QoS `utility`, y no en el pool
@@ -192,21 +206,34 @@ pub fn export_batch_with(
     let mut done = 0;
     let peak = in_order(n, lanes, &job, &mut |_| !cancel.load(Ordering::Relaxed), &mut |i, r| {
         let outcome = r.and_then(|(e, f)| {
+            if !junto && !b.dir.is_dir() {
+                ida.store(true, Ordering::Relaxed);
+                return Err(se_fue(i));
+            }
             let name = crate::nombres::file_name_for(&s.naming, creator, &f, i + 1, s.format);
             let base = if junto { b.items[i].source.parent().unwrap_or(Path::new("")) } else { b.dir };
             let sub = subfolder_for(&s.naming, creator, &f, i + 1, &now);
-            let folder = if sub.is_empty() { base.to_path_buf() } else { base.join(&sub) };
-            match placer.destination_in(&folder, &name)? {
-                Destination::Skip(p) => Ok(Outcome::Skipped { path: p.display().to_string() }),
-                Destination::Write(p) => {
-                    std::fs::create_dir_all(&folder).map_err(|e| Error::Io(format!("{}: {e}", folder.display())))?;
-                    let written = e.write(&p, cancel);
-                    // Escrito, aunque después el original no cuadre (`Internal`): el nombre ya es del lote.
-                    if matches!(written, Ok(_) | Err(Error::Internal(_))) {
-                        placer.written(&p);
+            let mut coloca = |sub: &str, name: &str| {
+                let folder = if sub.is_empty() { base.to_path_buf() } else { base.join(sub) };
+                match placer.destination_in(&folder, name)? {
+                    Destination::Skip(p) => Ok(Outcome::Skipped { path: p.display().to_string() }),
+                    Destination::Write(p) => {
+                        std::fs::create_dir_all(&folder)
+                            .map_err(|e| Error::Io(format!("{}: {}", folder.display(), motivo(&e))))?;
+                        let written = e.write(&p, cancel);
+                        // Escrito, aunque después el original no cuadre (`Internal`): el nombre ya es del lote.
+                        if matches!(written, Ok(_) | Err(Error::Internal(_))) {
+                            placer.written(&p);
+                        }
+                        written.map(Outcome::Exported)
                     }
-                    written.map(Outcome::Exported)
                 }
+            };
+            match coloca(&sub, &name) {
+                Err(Error::Io(m)) if m.ends_with(CARACTER_NO_ADMITIDO) => {
+                    coloca(&lo_que_admite(base, &sub), &lo_que_admite(base, &name))
+                }
+                r => r,
             }
         });
         outcomes[i] = Some(match outcome {
@@ -228,6 +255,20 @@ pub fn export_batch_with(
         .collect();
     let cancelled = entries.iter().any(|e| matches!(e.outcome, Outcome::Cancelled {}));
     Ok(BatchReport { entries, lanes, peak, cancelled })
+}
+
+/// `s` con los caracteres que el disco de `dir` no admite en un nombre cambiados por `_`. Se le pregunta a él, uno a uno: el
+/// del Mac rechaza lo que Unicode no tenía asignado en su versión, y no hay tabla que coincida con la suya (T090). Sólo se
+/// llega aquí cuando ya ha rechazado el nombre entero.
+fn lo_que_admite(dir: &Path, s: &str) -> String {
+    let admite = |c: char| {
+        let p = dir.join(format!(".{c}.cedarlabs-tmp"));
+        match std::fs::File::create_new(&p) {
+            Ok(_) => std::fs::remove_file(&p).is_ok(),
+            Err(e) => motivo(&e) != CARACTER_NO_ADMITIDO,
+        }
+    };
+    s.chars().map(|c| if c.is_ascii() || admite(c) { c } else { '_' }).collect()
 }
 
 // ── Dónde va cada fichero (su `Placer`) ─────────────────────────────────────────────────────────────────────────────

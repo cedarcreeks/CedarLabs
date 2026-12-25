@@ -21,6 +21,8 @@ pub enum Depende {
     Control(&'static str, f64),
     /// Sólo actúa con la conversión del negativo en «Avanzado».
     Avanzado,
+    /// Sólo actúa en «Avanzado» y con otro control fuera de su valor por defecto (T095).
+    AvanzadoY(&'static str, f64),
     /// Sólo actúa con un perfil que no sea el de por defecto («Color»).
     Perfil,
     /// Sólo actúa en blanco y negro (el tratamiento o un perfil B/N).
@@ -125,7 +127,8 @@ const fn d(id: &'static str, nombre: &'static str, esencial: bool, de: Depende, 
     Ficha { id, nombre, esencial, depende: Some((de, por)), escala: Escala::Directa }
 }
 
-const AVANZADO: &str = "sólo actúa con la conversión en «Avanzado», como en Lightcraft";
+const AVANZADO: &str = "sólo actúa con la conversión en «Avanzada», como en Lightcraft";
+const TONO_VIRADO: &str = "un virado sólo se ve con su cantidad, y con la conversión en «Avanzada»";
 const CORTE: &str = "un corte mueve la frontera entre dos regiones de la curva: con la curva plana no cambia nada";
 const TONO_RUEDA: &str = "el tono de una rueda sólo se ve con su saturación";
 const GRADACION: &str = "reparte un virado que tiene que existir";
@@ -137,6 +140,9 @@ const RUIDO_COLOR: &str = "afina la reducción del ruido de color que haya";
 const FRANJAS: &str = "acota qué tonos corrige la eliminación de franjas, que tiene que estar activa";
 const INTENSIDAD: &str = "escala el perfil elegido: con «Color», el de por defecto, no hay nada que escalar";
 const BANDA_BN: &str = "aclara u oscurece los grises que salen de ese color: sólo actúa en blanco y negro";
+
+const LUCES: Depende = Depende::AvanzadoY("negative.highlightAmount", 60.0);
+const SOMBRAS: Depende = Depende::AvanzadoY("negative.shadowAmount", 60.0);
 
 /// Las secciones, en el orden de la tubería.
 pub const SECCIONES: &[Seccion] = &[
@@ -158,6 +164,25 @@ pub const SECCIONES: &[Seccion] = &[
             d("negative.blacks", "Negros", false, Depende::Avanzado, AVANZADO),
             d("negative.fade", "Desvanecido", false, Depende::Avanzado, AVANZADO),
             d("negative.glow", "Brillo suave", false, Depende::Avanzado, AVANZADO),
+            d("negative.highlightRolloff", "Caída de las luces", false, Depende::Avanzado, AVANZADO),
+            d("negative.shadowRolloff", "Caída de las sombras", false, Depende::Avanzado, AVANZADO),
+        ],
+    },
+    // Lo que mueve el color de la copia (T095): con un negativo B/N la sección no sale, porque su positivo es gris.
+    Seccion {
+        id: "copia",
+        titulo: "Virado de la copia",
+        interpretacion: true,
+        fichas: &[
+            d("negative.separation", "Separación de color", true, Depende::Avanzado, AVANZADO),
+            d("negative.highlightAmount", "Luces: cantidad", true, Depende::Avanzado, AVANZADO),
+            d("negative.highlightHue", "Luces: tono", true, LUCES, TONO_VIRADO),
+            d("negative.highlightReach", "Luces: alcance", false, LUCES, TONO_VIRADO),
+            d("negative.midAmount", "Medios: cantidad", true, Depende::Avanzado, AVANZADO),
+            d("negative.midHue", "Medios: tono", true, Depende::AvanzadoY("negative.midAmount", 60.0), TONO_VIRADO),
+            d("negative.shadowAmount", "Sombras: cantidad", true, Depende::Avanzado, AVANZADO),
+            d("negative.shadowHue", "Sombras: tono", true, SOMBRAS, TONO_VIRADO),
+            d("negative.shadowReach", "Sombras: alcance", false, SOMBRAS, TONO_VIRADO),
         ],
     },
     Seccion {
@@ -329,6 +354,8 @@ pub const SECCIONES: &[Seccion] = &[
             f("mixer.magenta.lum", "Magenta: luminancia", false),
         ],
     },
+    // sus controles van por cada color cogido (`color_punto::vista_json`)
+    Seccion { id: COLOR_PUNTO, titulo: "Color por punto", interpretacion: false, fichas: &[] },
     Seccion {
         id: "bn",
         titulo: "Mezcla de blanco y negro",
@@ -475,13 +502,13 @@ pub const SECCIONES: &[Seccion] = &[
 ];
 
 /// Los modos de la perspectiva automática (`geometry.upright`) que enseña «Geometría», en el orden del menú de Lightcraft.
-/// El guiado (dibujar las líneas) va con las máscaras, en 0.4 (`docs/LIGHTCRAFT.md`).
 pub const PERSPECTIVA: &[(&str, &str)] = &[
     ("off", "Sin corrección"),
     ("auto", "Automática"),
     ("level", "Nivelar"),
     ("vertical", "Vertical"),
     ("full", "Completa"),
+    ("guided", "Guiada"),
 ];
 
 /// Lo que el motor tiene y no se enseña en ningún material: cada uno, con su destino en `docs/LIGHTCRAFT.md`.
@@ -491,7 +518,7 @@ pub const OCULTOS: &[Oculto] = &[
     Oculto {
         patron: "optics.profile*",
         destino: "0.3",
-        motivo: "necesitan el perfil del objetivo (`lensdb`), y un escaneo no lo trae",
+        motivo: "necesitan elegir el perfil del objetivo (`lensdb`); el que trae un RAW se aplica al abrirlo",
     },
     Oculto { patron: "optics.aiDefringe", destino: "0.4", motivo: "es un modelo" },
     Oculto { patron: "lensBlur.*", destino: "0.4", motivo: "el desenfoque por profundidad va con las máscaras" },
@@ -554,6 +581,14 @@ pub fn solo_color(id: &str) -> Option<&'static str> {
     SOLO_EN_COLOR.iter().any(|p| casa(p, id)).then_some(MOTIVO_SOLO_COLOR)
 }
 
+pub const MOTIVO_MEZCLADOR: &str = "en blanco y negro el mezclador de color no actúa: para eso está la mezcla B/N";
+
+/// Por qué un control no actúa nunca en blanco y negro con el proceso de las fotos nuevas, o `None` si actúa. Hasta el proceso 19 el
+/// mezclador movía el color antes de pasarlo a gris; desde el 22, no (T094).
+pub fn nunca_en_bn(id: &str) -> Option<&'static str> {
+    casa("mixer.*", id).then_some(MOTIVO_MEZCLADOR)
+}
+
 /// Por qué un control del motor no se enseña con un material, o `None` si se enseña.
 pub fn oculto(id: &str, m: Material) -> Option<&'static str> {
     if let Some(o) = OCULTOS.iter().find(|o| casa(o.patron, id)) {
@@ -570,13 +605,30 @@ pub fn oculto(id: &str, m: Material) -> Option<&'static str> {
     None
 }
 
+/// La sección de los colores cogidos de la foto (T081): no tiene controles fijos.
+pub const COLOR_PUNTO: &str = "puntos";
+
+/// Un control de un color cogido, como los del inspector.
+pub(crate) fn control_de_punto(i: usize, campo: &str, nombre: &str, esencial: bool) -> Value {
+    let c = controls::INDEXED
+        .iter()
+        .find(|c| c.id.strip_prefix("pointColor.") == Some(campo))
+        .expect("cada campo es un control del motor (lo comprueba un test)");
+    json!({
+        "id": format!("pointColor.{i}.{campo}"), "nombre": nombre, "esencial": esencial, "min": c.min, "max": c.max,
+        "defecto": c.default, "paso": c.step, "decimales": c.decimals as u32, "depende": null, "soloColor": null,
+        "escala": "directa",
+    })
+}
+
 /// Las secciones con lo que se enseña con un material (las que se quedan sin nada, fuera).
 pub fn secciones(m: Material) -> Vec<(Seccion, Vec<Ficha>)> {
     SECCIONES
         .iter()
         .filter_map(|s| {
             let v: Vec<Ficha> = s.fichas.iter().filter(|f| oculto(f.id, m).is_none()).copied().collect();
-            (!v.is_empty()).then_some((*s, v))
+            let queda = !v.is_empty() || (s.id == COLOR_PUNTO && m != Material::NegativeBw);
+            queda.then_some((*s, v))
         })
         .collect()
 }
@@ -633,6 +685,9 @@ pub fn inspector_json(m: Material) -> String {
                         None => Value::Null,
                         Some((Depende::Control(id, v), por)) => json!({"control": id, "valor": v, "motivo": por}),
                         Some((Depende::Avanzado, por)) => json!({"avanzado": true, "motivo": por}),
+                        Some((Depende::AvanzadoY(id, v), por)) => {
+                            json!({"avanzado": true, "control": id, "valor": v, "motivo": por})
+                        }
                         Some((Depende::Perfil, por)) => json!({"perfil": true, "motivo": por}),
                         Some((Depende::BlancoYNegro, por)) => json!({"bn": true, "motivo": por}),
                     };
@@ -640,6 +695,9 @@ pub fn inspector_json(m: Material) -> String {
                         "id": f.id, "nombre": f.nombre, "esencial": f.esencial, "min": min, "max": max,
                         "defecto": defecto, "paso": paso, "decimales": decimales, "depende": depende,
                         "soloColor": solo_color(f.id),
+                        "nuncaEnBn": nunca_en_bn(f.id),
+                        // Si al arrastrarlo con ⌥ se ve lo que mira (T088).
+                        "vista": crate::Session::vista_de_control(f.id).is_some(),
                         "escala": match f.escala {
                             Escala::Directa => "directa",
                             Escala::TemperaturaRelativa => "temperatura_relativa",
@@ -651,7 +709,9 @@ pub fn inspector_json(m: Material) -> String {
             let mut v =
                 json!({"id": s.id, "titulo": s.titulo, "interpretacion": s.interpretacion, "controles": controles});
             // por la frontera del recorte, no por `edit_set`: los de las secciones que deforman la foto (T034)
-            if s.fichas.iter().all(|f| crate::recorte::POR_EL_RECORTE.iter().any(|p| f.id.starts_with(p))) {
+            if !s.fichas.is_empty()
+                && s.fichas.iter().all(|f| crate::recorte::POR_EL_RECORTE.iter().any(|p| f.id.starts_with(p)))
+            {
                 v["porElRecorte"] = true.into();
             }
             if s.id == "geometria" {

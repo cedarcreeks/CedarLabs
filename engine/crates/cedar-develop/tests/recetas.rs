@@ -21,11 +21,8 @@ fn tabla() -> Value {
 }
 
 #[test]
-fn la_tabla_es_del_lightcraft_fijado() {
-    let sha = tabla()["lightcraft"].as_str().expect("sha").to_string();
-    let lock =
-        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock")).unwrap();
-    assert!(lock.contains(&format!("lightcraft?rev={sha}#{sha}")), "la tabla es de {sha}, y el Cargo.lock fija otro");
+fn la_tabla_es_la_del_oraculo() {
+    assert_eq!(tabla()["lightcraft"], cedar_develop::ORACULO_REV);
 }
 
 /// La diferencia aprobada (DT038) que explica un desacuerdo, mirando sólo los parámetros.
@@ -276,14 +273,32 @@ fn ajustes() -> impl Strategy<Value = ExportSettings> {
         MetadataPolicy::Copyright,
         MetadataPolicy::None,
     ]);
-    (formato, espacio(), tamaño(), enfoque, cantidad, politica, any::<bool>(), derechos(), nombres()).prop_map(
-        |(format, space, resize, sharpen, sharpen_amount, metadata, remove_location, rights, naming)| {
+    (formato, espacio(), tamaño(), enfoque, cantidad, politica, any::<[bool; 2]>(), derechos(), nombres()).prop_map(
+        |(
+            format,
+            space,
+            resize,
+            sharpen,
+            sharpen_amount,
+            metadata,
+            [remove_location, gray_if_neutral],
+            rights,
+            naming,
+        )| {
             // Con «nada» los derechos no se admiten (Lightcraft tampoco): esa combinación no es una receta.
             let rights = if metadata == MetadataPolicy::None { None } else { rights };
             ExportSettings {
                 format,
                 space,
-                options: ExportOptions { resize, sharpen, sharpen_amount, metadata, remove_location, rights },
+                options: ExportOptions {
+                    resize,
+                    sharpen,
+                    sharpen_amount,
+                    metadata,
+                    remove_location,
+                    gray_if_neutral,
+                    rights,
+                },
                 naming,
             }
         },

@@ -5,13 +5,28 @@ import Foundation
 public struct CedarError: Error, Equatable, Sendable, CustomStringConvertible {
     public enum Tipo: Int32, Sendable {
         case io = 1, formatoNoAdmitido, decodificacion, perfilNoAdmitido, edicionNoValida, cancelado,
-             sobrescribiriaOriginal, codificacion, biblioteca, argumentoNoValido, interno = 99
+             sobrescribiriaOriginal, codificacion, biblioteca, argumentoNoValido, bibliotecaDanada, interno = 99
     }
     public let codigo: Int32
     public let mensaje: String
     public var tipo: Tipo { Tipo(rawValue: codigo) ?? .interno }
-    public var description: String { mensaje }
+    /// Lo que se enseña: el mensaje sin el tipo de error con que lo abre el motor cuando no dice nada a quien edita (T023). El
+    /// tipo sigue en `codigo`.
+    public var description: String {
+        let tipo = switch self.tipo {
+        case .edicionNoValida: "documento de edición no válido: "
+        case .biblioteca: "error de la biblioteca: "
+        default: ""
+        }
+        return mensaje.hasPrefix(tipo) ? String(mensaje.dropFirst(tipo.count)) : mensaje
+    }
     public init(codigo: Int32, mensaje: String) { self.codigo = codigo; self.mensaje = mensaje }
+}
+
+/// Un error como frase, para cuando va solo (en una hoja o en un aviso) y no detrás de «No se guardó: ».
+public func frase(_ e: any Error) -> String {
+    let s = "\(e)"
+    return s.prefix(1).uppercased() + s.dropFirst()
 }
 
 /// Lo que el motor revela: un documento de edición de cualquier esquema, en el JSON del motor.
@@ -135,14 +150,20 @@ public struct DocumentoRevelado: Equatable, Sendable, DocumentoMotor {
 
     /// El perfil asignado al original, o `nil` si se lee con el del fichero.
     public var asignado: EspacioColor? {
-        let j = try? JSONSerialization.jsonObject(with: Data(texto.utf8)) as? [String: Any]
-        return ((j?["interpretation"] as? [String: Any])?["assign"] as? String).flatMap(EspacioColor.init(rawValue:))
+        interpretacion?.asignado.flatMap(EspacioColor.init(rawValue:))
     }
 
     /// El revelado por defecto con la misma interpretación (material, medidas, modo, perfil asignado): «Restablecer».
     public func sinRevelado() throws -> DocumentoRevelado {
         var j: UnsafeMutablePointer<CChar>? = nil
         try llamar { cedar_develop_with_neutral_develop(texto, &j, $0) }
+        return DocumentoRevelado(normalizado: tomar(j) ?? "")
+    }
+
+    /// El mismo revelado con el proceso de las fotos nuevas (T094): los controles se quedan donde están y la foto puede cambiar.
+    public func conProcesoActual() throws -> DocumentoRevelado {
+        var j: UnsafeMutablePointer<CChar>? = nil
+        try llamar { cedar_develop_with_current_process(texto, &j, $0) }
         return DocumentoRevelado(normalizado: tomar(j) ?? "")
     }
 
@@ -263,15 +284,26 @@ public struct DocumentoRevelado: Equatable, Sendable, DocumentoMotor {
 
     /// Si la conversión del negativo está en «Avanzado».
     public var avanzado: Bool {
-        let j = try? JSONSerialization.jsonObject(with: Data(texto.utf8)) as? [String: Any]
-        let n = (j?["interpretation"] as? [String: Any])?["negative"] as? [String: Any]
-        return (n?["advanced"] as? Bool) ?? false
+        interpretacion?.avanzado ?? false
     }
 
     /// El material del documento (`digital`, `negative_bw`, `negative_colour`, `positive_colour`).
     public var material: String {
-        let j = try? JSONSerialization.jsonObject(with: Data(texto.utf8)) as? [String: Any]
-        return ((j?["interpretation"] as? [String: Any])?["material"] as? String) ?? "digital"
+        interpretacion?.material ?? "digital"
+    }
+
+    private struct Interpretacion: Decodable {
+        let material: String
+        let asignado: String?
+        let avanzado: Bool
+    }
+
+    /// Se la dice el motor, que ya tiene leído el documento: con muchos trazos de pincel, leerlo aquí para sacar una palabra
+    /// costaba varios milisegundos, y se pide varias veces por paso (T071).
+    private var interpretacion: Interpretacion? {
+        var j: UnsafeMutablePointer<CChar>? = nil
+        guard (try? llamar { cedar_develop_interpretation_json(texto, &j, $0) }) != nil else { return nil }
+        return try? decodificar(Interpretacion.self, tomar(j))
     }
 
     public func json() -> String { texto }
@@ -382,6 +414,17 @@ public struct Aspecto: Decodable, Equatable, Sendable {
     public let bnPorPerfil: Bool
     /// La mezcla B/N que se revela está a cero: en blanco y negro, lo «sólo en color» no se ve.
     public let mezclaBnNeutra: Bool
+    /// Con el proceso de esta foto, el mezclador de color llega al blanco y negro a través de la mezcla (hasta el 19; T094).
+    public let mezcladorEnBn: Bool
+    /// La foto se reveló con un proceso anterior al de las nuevas (T094).
+    public let procesoDeAntes: Bool
+
+    /// Por qué un control no actúa en blanco y negro en esta foto, o `nil` si actúa o la foto va en color.
+    public func motivoEnBn(_ c: ControlInspector) -> String? {
+        guard bn else { return nil }
+        if !mezcladorEnBn, let m = c.nuncaEnBn { return m }
+        return mezclaBnNeutra ? c.soloColor : nil
+    }
 }
 
 /// Un control del inspector: su nombre, si es esencial (si no, va en «Más») y su rango **tal como se enseña**.
@@ -410,9 +453,14 @@ public struct ControlInspector: Decodable, Equatable, Sendable, Identifiable {
     public let depende: Dependencia?
     /// En blanco y negro sólo se ve a través de la mezcla B/N: con ella a cero, no actúa (el motivo).
     public let soloColor: String?
+    /// En blanco y negro no actúa nunca con el proceso de las fotos nuevas (el motivo; T094).
+    public var nuncaEnBn: String?
+    /// Si arrastrarlo con ⌥ enseña lo que mira (T088): lo que se quema, lo que se pierde, dónde enfoca.
+    public var vista: Bool?
 
     /// Lo que se enseña, desde el valor del documento.
     public func enseñado(_ documento: Double) throws -> Double {
+        if escala == "directa" { return documento }
         var v = 0.0
         try llamar { cedar_inspector_shown_value(id, documento, &v, $0) }
         return v
@@ -420,6 +468,7 @@ public struct ControlInspector: Decodable, Equatable, Sendable, Identifiable {
 
     /// El valor del documento, desde lo que se enseña.
     public func delDocumento(_ enseñado: Double) throws -> Double {
+        if escala == "directa" { return enseñado }
         var v = 0.0
         try llamar { cedar_inspector_document_value(id, enseñado, &v, $0) }
         return v
@@ -469,10 +518,13 @@ public struct InfoImagen: Codable, Equatable, Sendable {
         case "declared-srgb": return "sRGB declarado por el fichero"
         case "assumed-srgb": return "Sin perfil: sRGB asignado"
         case "assumed-gray-srgb-trc": return "Sin perfil: curva sRGB asignada al gris"
+        case "camera-raw": return "De los números del sensor"
         default: return color_source
         }
     }
     public var colorAsignado: Bool { color_source.hasPrefix("assumed") }
+    /// Un RAW de cámara (T067): no trae perfil ni se le puede asignar.
+    public var esRaw: Bool { color_source == "camera-raw" }
 }
 
 public struct Recorte: Codable, Equatable, Sendable {
@@ -547,6 +599,11 @@ public struct Foto: Codable, Equatable, Sendable, Identifiable, Hashable {
     public let current_version: Int64?
     public let versions: Int
     public let notes: String?
+    /// Lo que se decidió de ella al elegir (T078).
+    public let flag: Marca
+    public let rating: Int
+    /// Lo que se ha escrito a mano de ella (T018); se lee con `escrito`.
+    public let info: DatosFoto?
     public let photo: Original
     public var has_edit: Bool { versions > 0 }
     public var path: String { photo.path }
@@ -754,7 +811,7 @@ public struct MapaCaptura: Sendable, Equatable {
     public func cuenta(_ c: Codigo) -> Int { cuentas[Int(c.rawValue)] }
 }
 
-/// Lo que deja pegar por grupos: el documento y si la conversión del negativo se quedó sin pegar (I13.2, D3).
+/// Lo que deja pegar por grupos: el documento y si la conversión del negativo o la medida del escaneo se quedaron sin pegar (I13.2, D3; T095).
 public struct Pegado: Sendable {
     public let documento: DocumentoRevelado
     public let conversionSinPegar: Bool
@@ -894,18 +951,66 @@ extension VistaRecorte {
         return dentro ? .asa(8) : .girar
     }
 
+    /// Las asas en el orden de Tab: el recorte entero (8) y, desde la esquina que se ve más arriba a la izquierda, las demás en el
+    /// sentido del reloj, también con la foto volteada (Lightcraft las recorre siempre por su número).
+    public var ordenAsas: [Int] {
+        guard tamano.count == 2 else { return [8] }
+        let q = esquinas(en: CGSize(width: tamano[0], height: tamano[1]))
+        guard q.count == 4 else { return [8] }
+        var vuelta = [0, 4, 1, 5, 2, 6, 3, 7]
+        if (q[1].x - q[0].x) * (q[2].y - q[1].y) - (q[1].y - q[0].y) * (q[2].x - q[1].x) < 0 { vuelta.reverse() }
+        let primera = (0..<4).min { q[$0].x + q[$0].y < q[$1].x + q[$1].y } ?? 0
+        let i = vuelta.firstIndex(of: primera) ?? 0
+        return [8] + vuelta[i...] + vuelta[..<i]
+    }
+
+    /// La que elige Tab (o ⇧Tab, `atras`) después de `asa`.
+    public func asaSiguiente(de asa: Int?, atras: Bool = false) -> Int {
+        let o = ordenAsas
+        guard let i = asa.flatMap({ o.firstIndex(of: $0) }) else { return atras ? o[o.count - 1] : o[0] }
+        return o[(i + (atras ? o.count - 1 : 1)) % o.count]
+    }
+
+    /// Dónde está un asa (0–7) o el centro del recorte (8), de 0 a 1 en la vista.
+    public func lugar(asa: Int) -> CGPoint {
+        let uno = CGSize(width: 1, height: 1), a = asas(en: uno)
+        return a.indices.contains(asa) ? a[asa] : centro(en: uno)
+    }
+
+    /// Lo que mueve `asa` una flecha, de 0 a 1 en la vista: `dx` y `dy` pasos del 0,1 % del lado largo de la foto. Con la
+    /// proporción bloqueada una esquina sólo puede ir por su diagonal: va por ella el paso entero, hacia el lado de la flecha.
+    /// (Arrastrarla en la dirección de la flecha, como Lightcraft, promedia lo que piden el ancho y el alto: medio paso, y con el
+    /// recorte girado más de unos 26°, a veces hacia el otro lado.)
+    public func pasoAsa(_ asa: Int, dx: Double, dy: Double) -> CGVector {
+        guard tamano.count == 2, tamano[0] > 0, tamano[1] > 0 else { return .zero }
+        let p = max(tamano[0], tamano[1]) / 1000
+        var (x, y) = (dx * p, dy * p)
+        if proporcion != nil, (0..<4).contains(asa) {
+            let q = esquinas(en: CGSize(width: tamano[0], height: tamano[1])), a = q[asa], b = q[(asa + 2) % 4]
+            let largo = hypot(a.x - b.x, a.y - b.y), lado = (a.x - b.x) * dx + (a.y - b.y) * dy
+            guard largo > 0, lado != 0 else { return .zero }
+            let k = hypot(dx, dy) * p / largo * (lado > 0 ? 1 : -1)
+            (x, y) = ((a.x - b.x) * k, (a.y - b.y) * k)
+        }
+        return CGVector(dx: x / tamano[0], dy: y / tamano[1])
+    }
+
     /// Cómo se llama la proporción bloqueada (`aspect_label` de Lightcraft): «Libre» sin bloquear; «Original» con la forma
-    /// de la foto; el nombre de la de la lista que coincida, en cualquier orientación (a menos del 0,4 %); si no, `1,37 : 1`.
-    public func nombreProporcion(_ lista: [ProporcionRecorte]) -> String {
+    /// de la foto; el nombre de una propia si es la misma (T099); el de la de la lista que coincida, en cualquier orientación (a
+    /// menos del 0,4 %); si no, `1,37 : 1`.
+    public func nombreProporcion(_ lista: [ProporcionRecorte], propias: [ProporcionPropia] = []) -> String {
         let libre = lista.first { $0.id == "free" }?.nombre ?? "Libre"
         guard let p = proporcion, p.count == 2, p[0] > 0, p[1] > 0 else { return libre }
         let r = Double(p[0]) / Double(p[1])
         let es = { (q: Double) in q.isFinite && q > 0 && (abs(r - q) / q < 0.004 || abs(1 / r - q) / q < 0.004) }
         if tamano.count == 2, tamano[1] > 0, es(tamano[0] / tamano[1]) { return lista.first { $0.id == "original" }?.nombre ?? "Original" }
+        if let suya = propias.first(where: { $0.es(p) }) { return suya.nombre }
         for e in lista {
             let partes = e.id.split(separator: "x")
             if partes.count == 2, let x = Double(partes[0]), let y = Double(partes[1]), es(x / y) { return e.nombre }
         }
+        // Al volver a poner el candado, el motor guarda los píxeles del recorte: la forma es la misma y los números no.
+        if let suya = propias.first(where: { es($0.ancho / $0.alto) }) { return suya.nombre }
         return String(format: "%.2f : 1", max(r, 1 / r)).replacingOccurrences(of: ".", with: ",")
     }
 }
@@ -1101,15 +1206,31 @@ public struct TonoNegativo: Decodable, Identifiable, Equatable, Sendable {
 
 /// Una receta de revelado propia (I13.4, X7, DT041): el revelado de una foto y los grupos que se pegan al aplicarla (ids
 /// de Lightcraft, en el orden de D3); `grupos` es `nil` en una de documento entero, las de 0.1.
-public struct RecetaRevelado: Decodable, Identifiable, Equatable, Hashable, Sendable {
+public struct RecetaRevelado: Decodable, Identifiable, Equatable, Hashable, Sendable, EnCarpeta {
     public let id: Int64
     public let nombre: String
     public let grupos: [String]?
     /// Si está entre las favoritas (I13.4, X9, DT043): salen primero.
     public let favorita: Bool
+    /// La carpeta en que sale (T026, DT143).
+    public let carpeta: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, nombre = "name", grupos = "groups", favorita = "favorite"
+        case id, nombre = "name", grupos = "groups", favorita = "favorite", carpeta = "folder"
+    }
+}
+
+/// Lo que se guarda en la biblioteca con su nombre y, si se quiere, en una carpeta: las recetas y los ajustes de máscara.
+public protocol EnCarpeta {
+    var carpeta: String? { get }
+}
+
+extension EnCarpeta {
+    /// Como salen en los menús: primero lo suelto y después cada carpeta, por su nombre. Dentro, en su orden.
+    public static func porCarpetas(_ todo: [Self]) -> [(carpeta: String?, dentro: [Self])] {
+        let grupos = Dictionary(grouping: todo, by: \.carpeta)
+        let nombres = grupos.keys.compactMap(\.self).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        return ([nil] + nombres).compactMap { c in grupos[c].map { (c, $0) } }
     }
 }
 
@@ -1123,6 +1244,11 @@ public struct GrupoAjustes: Decodable, Identifiable, Equatable, Sendable {
         var j: UnsafeMutablePointer<CChar>? = nil
         try llamar { cedar_develop_groups_json(&j, $0) }
         return try decodificar([GrupoAjustes].self, tomar(j))
+    }
+
+    /// Lo que no viaja entre materiales distintos, de los grupos pedidos (T095): la conversión, o sólo la medida del escaneo.
+    public static func delNegativo(_ grupos: [String]) -> String {
+        !grupos.contains("convertNegative") && grupos.contains("negativeMeasurement") ? "La medida del escaneo" : "La conversión del negativo"
     }
 }
 
@@ -1180,6 +1306,61 @@ public enum Conflicto: String, Codable, Sendable, CaseIterable {
     case numerar = "unique", sobrescribir = "overwrite", omitir = "skip"
 }
 
+/// Cómo se exportó la última vez con la hoja (T025): la receta y sus campos tal como se usaron (con los cambios sin guardar),
+/// la carpeta y qué hacer si el fichero ya existe. Vive en un fichero junto a la biblioteca, así que cada una tiene lo suyo.
+public struct UltimaExportacion: Codable, Equatable, Sendable {
+    /// El nombre de la receta elegida: la hoja vuelve a ella, tal como está guardada.
+    public var receta: String
+    /// Si los campos no eran los de la receta guardada.
+    public var cambiada: Bool
+    /// Los campos con que se exportó, en la forma completa del motor.
+    public var parametros: String
+    /// Si cada foto salió junto a su original.
+    public var juntoAlOriginal: Bool
+    /// La última carpeta elegida, aunque la última vez fuera junto a los originales; `nil`, ninguna todavía.
+    public var carpeta: String?
+    public var conflicto: Conflicto
+
+    public init(receta: String, cambiada: Bool, campos: CamposExportacion, carpeta: String?, conflicto: Conflicto) {
+        self.receta = receta; self.cambiada = cambiada; parametros = campos.parametros
+        juntoAlOriginal = campos.juntoAlOriginal; self.carpeta = carpeta; self.conflicto = conflicto
+    }
+
+    /// Dónde se guarda la de una biblioteca.
+    public static func fichero(biblioteca: String) -> URL {
+        URL(fileURLWithPath: biblioteca).deletingPathExtension().appendingPathExtension("ultima_exportacion.json")
+    }
+
+    /// La de una biblioteca; `nil` si nunca se exportó. Un fichero que no se entiende es un error, no un «nunca».
+    public static func leer(biblioteca: String) throws -> UltimaExportacion? {
+        let u = fichero(biblioteca: biblioteca)
+        guard FileManager.default.fileExists(atPath: u.path) else { return nil }
+        return try JSONDecoder().decode(Self.self, from: Data(contentsOf: u))
+    }
+
+    public func guardar(biblioteca: String) throws {
+        let e = JSONEncoder()
+        e.outputFormatting = [.sortedKeys, .prettyPrinted]
+        try e.encode(self).write(to: Self.fichero(biblioteca: biblioteca), options: .atomic)
+    }
+
+    /// Lo que hará repetirla, para el menú: «Web 2048» a «Salidas».
+    public var descripcion: String {
+        let sitio = juntoAlOriginal ? "junto a cada original" : "a «\(((carpeta ?? "") as NSString).lastPathComponent)»"
+        return "«\(receta)»" + (cambiada ? " con cambios, " : " ") + sitio
+    }
+
+    /// Por qué no se puede repetir, o `nil`: sin su carpeta no se exporta ni se crea otra, que en un disco sin conectar
+    /// dejaría las fotos en otro sitio.
+    public var impedimento: String? {
+        if juntoAlOriginal { return nil }
+        guard let c = carpeta else { return "No se sabe en qué carpeta fue la última vez." }
+        var esCarpeta: ObjCBool = false
+        let esta = FileManager.default.fileExists(atPath: c, isDirectory: &esCarpeta)
+        return esta && esCarpeta.boolValue ? nil : "La carpeta de la última vez no está: \(c)"
+    }
+}
+
 /// Lo que pasó con una foto de un lote.
 public enum ResultadoLote: Equatable, Sendable {
     case exportada(InformeExportacion)
@@ -1229,7 +1410,7 @@ public struct InformeLote: Decodable, Equatable, Sendable {
 
 /// Los campos de una receta de exportación, tal como los edita la hoja de exportar (I13.4, X6): salen de sus parámetros
 /// en forma completa (`completarReceta`, todo explícito como lo guarda la biblioteca) y vuelven a parámetros con
-/// `parametros`. Los derechos de la receta no se editan aquí: van tal cual.
+/// `parametros`.
 public struct CamposExportacion: Equatable, Sendable {
     public enum Formato: String, CaseIterable, Sendable { case jpeg, tiff }
 
@@ -1245,6 +1426,29 @@ public struct CamposExportacion: Equatable, Sendable {
         }
     }
 
+    /// Los derechos de una receta (`rights` de Lightcraft). Cada uno, `nil`: el del original; un texto: ése en su lugar; en
+    /// blanco: el fichero sale sin él.
+    public struct Derechos: Equatable, Sendable {
+        public var autor, copyright, condiciones, enlace: String?
+        /// `copyrighted`, `publicDomain`, `unknown` (el fichero no lo dice) o `nil`.
+        public var estado: String?
+        /// Alguno cambia lo del original.
+        public var hay: Bool { self != Derechos() }
+
+        public init(autor: String? = nil, copyright: String? = nil, estado: String? = nil, condiciones: String? = nil, enlace: String? = nil) {
+            self.autor = autor; self.copyright = copyright; self.estado = estado; self.condiciones = condiciones; self.enlace = enlace
+        }
+
+        init(json o: [String: Any]) {
+            func t(_ k: String) -> String? { o[k] as? String }
+            self.init(autor: t("creator"), copyright: t("copyright"), estado: t("copyrightStatus"), condiciones: t("usageTerms"), enlace: t("copyrightUrl"))
+        }
+
+        var json: [String: Any] {
+            ["creator": autor, "copyright": copyright, "copyrightStatus": estado, "usageTerms": condiciones, "copyrightUrl": enlace].compactMapValues { $0 }
+        }
+    }
+
     public var formato: Formato
     public var calidad: Int
     /// 8 o 16, en TIFF.
@@ -1256,8 +1460,10 @@ public struct CamposExportacion: Equatable, Sendable {
     public var cantidadEnfoque: String
     public var metadatos: String
     public var quitarUbicacion: Bool
-    /// Los derechos de la receta en JSON con las claves ordenadas, o `nil` si no trae.
-    public let derechos: String?
+    /// Una foto que sale sin color, en un canal (T012).
+    public var gris: Bool
+    /// Los derechos que la receta escribe en lugar de los del original (T025).
+    public var derechos: Derechos
     /// El nombre de cada fichero, con las fichas de Lightcraft y las de carrete (I13.4, X8, DT042); `{name}` es el del
     /// original.
     public var nombre: String
@@ -1280,6 +1486,7 @@ public struct CamposExportacion: Equatable, Sendable {
                                      ("megapixels", "Megapíxeles"), ("percent", "Porcentaje")]
     public static let enfoques = [("none", "Sin enfoque"), ("screen", "Pantalla"), ("matte", "Papel mate"), ("glossy", "Papel brillo")]
     public static let cantidades = [("low", "Bajo"), ("standard", "Normal"), ("high", "Alto")]
+    public static let estadosDerechos = [("copyrighted", "Con derechos reservados"), ("publicDomain", "Dominio público"), ("unknown", "Sin decirlo")]
     public static let politicasMetadatos = [("all", "Todos"), ("allExceptCamera", "Todos menos los de la cámara"),
                                             ("copyright", "Sólo los derechos"), ("none", "Ninguno")]
 
@@ -1310,11 +1517,8 @@ public struct CamposExportacion: Equatable, Sendable {
         cantidadEnfoque = try texto("sharpenAmount")
         metadatos = try texto("metadata")
         quitarUbicacion = (o["removeLocation"] as? Bool) ?? false
-        if let d = o["rights"], !(d is NSNull) {
-            derechos = String(decoding: try JSONSerialization.data(withJSONObject: d, options: [.sortedKeys]), as: UTF8.self)
-        } else {
-            derechos = nil
-        }
+        gris = (o["grayIfNeutral"] as? Bool) ?? false
+        derechos = Derechos(json: o["rights"] as? [String: Any] ?? [:])
         // La forma completa sólo los trae si no son los de siempre.
         nombre = (o["naming"] as? String) ?? "{name}"
         inicio = (o["startNumber"] as? NSNumber)?.intValue ?? 1
@@ -1336,7 +1540,8 @@ public struct CamposExportacion: Equatable, Sendable {
         } else {
             o["longEdge"] = 0
         }
-        if let d = derechos, let v = try? JSONSerialization.jsonObject(with: Data(d.utf8)) { o["rights"] = v }
+        if gris { o["grayIfNeutral"] = true }
+        if derechos.hay { o["rights"] = derechos.json }
         if nombre != "{name}" { o["naming"] = nombre }
         if inicio != 1 { o["startNumber"] = inicio }
         if juntoAlOriginal { o["destinationMode"] = "sameAsOriginal" }

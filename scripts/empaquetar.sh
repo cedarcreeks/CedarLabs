@@ -14,12 +14,21 @@ COMPILACION="$(git -C "$RAIZ" rev-list --count HEAD)"
 COMMIT="$(git -C "$RAIZ" rev-parse HEAD)"
 [ -z "$(git -C "$RAIZ" status --porcelain -- app engine brand scripts)" ] || COMMIT="$COMMIT con cambios sin subir"
 
+# La que conduce un guion lleva otro identificador, y con él sus propios ajustes: con el de siempre, una prueba escondió la barra lateral
+# de la app instalada (T102). `CEDAR_PRUEBAS=1` lo pide quien la conduce; nunca quien instala o publica.
+IDENTIFICADOR=com.cedarcreeks.CedarLabs
+[ "${CEDAR_PRUEBAS:-0}" != 1 ] || IDENTIFICADOR=com.cedarcreeks.CedarLabs.pruebas
+
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 bash "$RAIZ/scripts/compilar_motor.sh" >&2
 # `#filePath` y los mensajes de Swift, sin la ruta de este Mac (como el motor, en compilar_motor.sh).
 SIN_RUTA=(-Xswiftc -file-prefix-map -Xswiftc "$RAIZ=/cedarlabs")
-swift build -q -c release --package-path "$RAIZ/app" --product CedarLabs "${SIN_RUTA[@]}" >&2
-BIN="$(swift build -c release --package-path "$RAIZ/app" --show-bin-path "${SIN_RUTA[@]}")/CedarLabs"
+# Los defectos plantados se ensayan con la compilación de depuración, que tarda 3 s y no 35 (23-dic). Sólo vale junto a CEDAR_DEPURABLE,
+# que nunca pone quien instala o publica: lo que sale de aquí para usarse va siempre optimizado.
+CONFIG=release
+if [ "${CEDAR_DEPURABLE:-0}" = 1 ] && [ "${CEDAR_CONFIG:-release}" = debug ]; then CONFIG=debug; SIN_RUTA=(); fi
+swift build -q -c "$CONFIG" --package-path "$RAIZ/app" --product CedarLabs ${SIN_RUTA[@]+"${SIN_RUTA[@]}"} >&2
+BIN="$(swift build -c "$CONFIG" --package-path "$RAIZ/app" --show-bin-path ${SIN_RUTA[@]+"${SIN_RUTA[@]}"})/CedarLabs"
 [ -x "$BIN" ] || { echo "empaquetar: no está el ejecutable $BIN" >&2; exit 1; }
 
 # El driver propio del V100 (T044): el programa de la misma versión de CedarScan que pone la ventana. Ésta lo ofrece si lo
@@ -50,7 +59,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleIdentifier</key><string>com.cedarcreeks.CedarLabs</string>
+  <key>CFBundleIdentifier</key><string>$IDENTIFICADOR</string>
   <key>CFBundleName</key><string>CedarLabs</string>
   <key>CFBundleDisplayName</key><string>CedarLabs</string>
   <key>CFBundleExecutable</key><string>CedarLabs</string>
@@ -85,7 +94,7 @@ codesign --verify --strict --deep "$APP" >&2
 # Arranca dentro del paquete: sin nada que hacer, dice su uso y no toca el USB.
 # Nada de quien la compila: ni su carpeta ni su nombre de usuario. En los bytes de todo lo que lleva: `strings -a` no mira la
 # tabla de símbolos y daba por limpia una app con 60 rutas.
-if CON_RUTA="$(LC_ALL=C grep -rlaF "$HOME/" "$APP")"; then
+if [ "$CONFIG" = release ] && CON_RUTA="$(LC_ALL=C grep -rlaF "$HOME/" "$APP")"; then
     echo "empaquetar: hay rutas de este Mac dentro de: $CON_RUTA" >&2; exit 1
 fi
 DICE="$("$APP/Contents/MacOS/cedar-v100" 2>&1 || true)"

@@ -161,7 +161,10 @@ proptest! {
     fn d4_aplicar_es_lo_de_lightcraft((d, i, cantidad) in estrategia()) {
         let lc = &de_lightcraft()[i];
         let r = d.with_preset(&lc.id, cantidad).unwrap();
-        prop_assert_eq!(&r.develop, &lc.apply_on(&d.develop, &d.develop, cantidad / 100.0));
+        // (al 0 %, la foto sin tocar: Lightcraft 0.24 pone ya los tonos del preset donde la saturación es 0)
+        if cantidad > 0.0 {
+            prop_assert_eq!(&r.develop, &lc.apply_on(&d.develop, &d.develop, cantidad / 100.0));
+        }
         prop_assert_eq!(&r.interpretation, &d.interpretation);
         prop_assert!(r.validate().is_ok());
         if cantidad == 0.0 {

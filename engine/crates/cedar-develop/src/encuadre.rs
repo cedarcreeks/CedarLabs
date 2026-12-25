@@ -49,6 +49,45 @@ pub(crate) fn a_medir<'a>(src: &'a Rgb32f, s: &DevelopSettings, border: f64) -> 
     Ok(Cow::Owned(o.crop(x0, y0, x1 - x0, y1 - y0)))
 }
 
+/// El color del escaneo (sRGB lineal, de 0 a 1) alrededor del punto (`x`, `y`) de la vista, de 0 a 1: la media de los puntos que hay
+/// a menos de una doscientosava parte del lado largo, de 2 a 32. El punto se lleva al escaneo con la orientación y el recorte, como
+/// el cuentagotas de Lightcraft (`develop.negativePick`); la lente y la perspectiva no son de la película.
+pub(crate) fn color_del_escaneo(src: &Rgb32f, s: &DevelopSettings, x: f64, y: f64) -> Result<[f64; 3]> {
+    if src.width == 0 || src.height == 0 {
+        return Err(Error::InvalidEdit("el escaneo no tiene píxeles".into()));
+    }
+    let encuadre = DevelopSettings { orientation: s.orientation, crop: s.crop, ..Default::default() };
+    let frame = lightcraft_pipeline::frame_for(src, &Default::default(), &encuadre, true);
+    let r = frame.crop.rect_px(frame.ow, frame.oh);
+    let lado = |v: f64| if v.is_finite() { v.round().clamp(1.0, 65536.0) as usize } else { 1 };
+    let (w, h) = (lado(r.x1 - r.x0), lado(r.y1 - r.y0));
+    let (px, py) = frame.out_to_oriented(w, h).apply_real(x.clamp(0.0, 1.0) * w as f64, y.clamp(0.0, 1.0) * h as f64);
+    let (ow, oh) = if s.orientation.swaps_axes() { (src.height, src.width) } else { (src.width, src.height) };
+    let en = |v: f64, n: usize| if v.is_finite() { (v.floor() as isize).clamp(0, n as isize - 1) } else { 0 };
+    let (cx, cy) = (en(px, ow), en(py, oh));
+    let radio = (ow.max(oh) / 200).clamp(2, 32) as isize;
+    // Punto a punto y no girando el escaneo entero: esto se pregunta con cada movimiento del puntero.
+    let (fw, fh) = (src.width as isize - 1, src.height as isize - 1);
+    let vecinos: Vec<[f32; 3]> = (-radio..=radio)
+        .flat_map(|dy| (-radio..=radio).map(move |dx| (dx, dy)))
+        .map(|(dx, dy)| {
+            let (x, y) = ((cx + dx).clamp(0, ow as isize - 1), (cy + dy).clamp(0, oh as isize - 1));
+            let (sx, sy) = match s.orientation {
+                Orientation::Normal => (x, y),
+                Orientation::FlipH => (fw - x, y),
+                Orientation::Rotate180 => (fw - x, fh - y),
+                Orientation::FlipV => (x, fh - y),
+                Orientation::Transpose => (y, x),
+                Orientation::Rotate90 => (y, fh - x),
+                Orientation::Transverse => (fw - y, fh - x),
+                Orientation::Rotate270 => (fw - y, x),
+            };
+            src.get(sx as usize, sy as usize)
+        })
+        .collect();
+    Ok(lightcraft_pipeline::negative::scan_colour_mean(&vecinos))
+}
+
 /// El lado largo, en puntos, al que se promedia lo que se mide (T056).
 const LADO_MEDIDA: f64 = 800.0;
 

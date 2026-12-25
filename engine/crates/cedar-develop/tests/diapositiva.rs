@@ -86,14 +86,15 @@ fn r1_el_recorte_del_original_se_marca_y_no_se_recupera() {
     // El recorte del revelado: la diapositiva sin recorte en el original, sobreexpuesta al revelar.
     let d = diapositiva(0.0, &Escaner::ficha(16), 5);
     let s = Session::from_bytes(&tiff_de_codigos(&d)).unwrap();
-    let mas = mapa(&s, &con(Interpretation::positive_colour(), &[("light.exposure", 2.0)]));
+    // +4 y no +2: con el proceso de las fotos nuevas la exposición comprime antes de llegar al blanco (T094)
+    let mas = mapa(&s, &con(Interpretation::positive_colour(), &[("light.exposure", 4.0)]));
     assert_eq!(mas.counts[capture::SOURCE_HIGH as usize], 0, "sin recorte en el original");
-    assert!(mas.counts[capture::RENDER_HIGH as usize] > 10_000, "con +2 el revelado recorta: {:?}", mas.counts);
+    assert!(mas.counts[capture::RENDER_HIGH as usize] > 10_000, "con +4 el revelado recorta: {:?}", mas.counts);
     let igual = mapa(&s, &con(Interpretation::positive_colour(), &[]));
     assert_eq!(igual.counts[capture::RENDER_HIGH as usize], 0, "sin subir, nada recortado: {:?}", igual.counts);
     // Y lo marcado como recortado por el revelado es justo lo que tiene un canal en 255 en la vista de 8 bits; hay
     // píxeles en el borde (254) que no lo están.
-    let v = revelar8(&s, &con(Interpretation::positive_colour(), &[("light.exposure", 2.0)]));
+    let v = revelar8(&s, &con(Interpretation::positive_colour(), &[("light.exposure", 4.0)]));
     let mut borde = 0;
     for (i, &c) in mas.codes.iter().enumerate() {
         let p = &v[i * 4..i * 4 + 3];

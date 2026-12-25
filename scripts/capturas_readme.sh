@@ -4,7 +4,7 @@
 set -euo pipefail
 RAIZ="$(cd "$(dirname "$0")/.." && pwd)"
 SALIDA="$RAIZ/build/capturas_readme"
-APP="$(bash "$RAIZ/scripts/empaquetar.sh")"
+APP="$(CEDAR_PRUEBAS=1 bash "$RAIZ/scripts/empaquetar.sh")"
 rm -rf "$SALIDA"
 mkdir -p "$SALIDA" "$RAIZ/docs/img"
 echo "$RAIZ/engine/fixtures/srgb_q90.jpg" > "$SALIDA/lista.txt"  # el guion pide una lista; aquí no se usa

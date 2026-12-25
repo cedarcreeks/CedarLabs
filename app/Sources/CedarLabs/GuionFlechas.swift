@@ -8,10 +8,11 @@ extension Guion {
     private static let izq: UInt16 = 123, der: UInt16 = 124, abajo: UInt16 = 125, arriba: UInt16 = 126, esc: UInt16 = 53
 
     /// Una flecha (o Esc). `repeticiones`, las que manda macOS al mantenerla; se suelta al final.
-    private func flecha(_ k: UInt16, _ w: NSWindow, mayus: Bool = false, repeticiones: Int = 0) {
+    func flecha(_ k: UInt16, _ w: NSWindow, mayus: Bool = false, mods: NSEvent.ModifierFlags = [], repeticiones: Int = 0) {
         let c = [Self.izq: "\u{F702}", Self.der: "\u{F703}", Self.abajo: "\u{F701}", Self.arriba: "\u{F700}", Self.esc: "\u{1B}"][k] ?? ""
         var flags: NSEvent.ModifierFlags = k == Self.esc ? [] : [.numericPad, .function]
         if mayus { flags.insert(.shift) }
+        flags.formUnion(mods)
         func manda(_ tipo: NSEvent.EventType, repetida: Bool) {
             if let e = NSEvent.keyEvent(with: tipo, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
                                         windowNumber: w.windowNumber, context: nil, characters: c, charactersIgnoringModifiers: c,
@@ -35,7 +36,9 @@ extension Guion {
     }
 
     /// Un clic de verdad en un punto de la ventana. El «soltar» se encola antes: un deslizador sigue el ratón en su propio
-    /// bucle hasta que le llega.
+    /// bucle hasta que le llega. Con otra app delante, macOS no deja activarse a ésta, y una ventana que no es la clave descarta
+    /// el clic si la vista no quiere el primero (`acceptsFirstMouse`): un ratón de verdad la habría activado antes. Entonces se
+    /// da a la vista que hay debajo (23-dic: con Safari delante, la lista de las muestras no se enteraba, siempre).
     func clic(_ p: NSPoint, _ w: NSWindow) {
         func evento(_ tipo: NSEvent.EventType) -> NSEvent? {
             NSEvent.mouseEvent(with: tipo, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
@@ -43,7 +46,11 @@ extension Guion {
         }
         guard let baja = evento(.leftMouseDown), let sube = evento(.leftMouseUp) else { return }
         NSApp.postEvent(sube, atStart: false)
-        NSApp.sendEvent(baja)
+        if !w.isKeyWindow, let v = w.contentView?.superview?.hitTest(p), !v.acceptsFirstMouse(for: baja) {
+            v.mouseDown(with: baja)
+        } else {
+            NSApp.sendEvent(baja)
+        }
     }
 
     private func seVe(_ s: NSSlider?) -> Bool { s.map { $0.visibleRect.intersection($0.bounds).height > 4 } ?? false }
@@ -195,7 +202,8 @@ extension Guion {
         flecha(Self.der, w)
         await finDeEvento("T046, ángulo, un paso")
         // T057: el rótulo, entero y en una línea. Partido en tres («Án-gu-lo», 22-dic), no se lee la palabra.
-        let rotulo = await esperar(tope: 3) { self.leido(w.contentView).contains { $0.texto.hasPrefix("Ángulo") } } != nil
+        // Vision se deja la tilde de la Á según el día (25-dic: se ve entera en la captura): aquí se juzga si la palabra va seguida.
+        let rotulo = await esperar(tope: 3) { self.leido(w.contentView).contains { $0.texto.folding(options: .diacriticInsensitive, locale: nil).hasPrefix("Angulo") } } != nil
         anota("rotulo_angulo", rotulo, "el rótulo del ángulo no se lee entero: \(leido(w.contentView).map(\.texto).suffix(30))")
         flecha(Self.der, w, mayus: true)
         await finDeEvento("T046, ángulo")

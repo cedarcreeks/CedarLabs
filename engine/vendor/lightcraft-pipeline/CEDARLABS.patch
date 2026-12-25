@@ -1,0 +1,455 @@
+diff -ruN a/src/colorops.rs b/src/colorops.rs
+--- a/src/colorops.rs
++++ b/src/colorops.rs
+@@ -17,6 +17,8 @@
+     /// A new Point Color entry follows any existing entries.
+     Point,
+     Bw,
++    /// CedarLabs (T081): what the colour tools get, after the mixer stage and the curves of a process that has them.
++    Tools,
+ }
+ 
+ /// OkLCh from mean OkLab over a 3×3 footprint of the SDR proxy, at normalized photo coordinates.
+@@ -92,6 +94,149 @@
+     Ok(lch)
+ }
+ 
++/// CedarLabs (T081): a Point Color sample resolved for the per-pixel stage.
++pub fn point_k(p: &lightcraft_develop::PointColor) -> PointK {
++    PointK::new(&crate::bridge::to_craft_point_color(p))
++}
++
++/// CedarLabs (T081): how much each pixel of the render `req` belongs to the range of Point Color sample `i` (0..1), and how much
++/// it would on its own colour alone, as in Lightcraft (see [`PointsSoft`]). Measured where the sample acts: the working-space colour after the colour mixer and the samples before it. [`crate::Overlay::PointColorRange`]
++/// measures the finished 8-bit image instead, so vibrance, saturation, grading or an output space other than sRGB move the
++/// colours out of the range it shows (and into it).
++pub fn point_range(
++    src: &lightcraft_raster::Rgb32f,
++    info: &crate::SourceInfo,
++    settings: &DevelopSettings,
++    req: &crate::RenderRequest,
++    i: usize,
++) -> Result<[lightcraft_raster::Plane; 2], String> {
++    use crate::finish::{FinishParams, FinishParamsInput, Stop, finish_with};
++    use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
++    let effective = settings.effective();
++    let point = effective.point_colors.get(i).ok_or("no such sample")?;
++    let k = point_k(point);
++    // neutral samples are not among the resolved ops
++    let before = effective.point_colors.iter().take(i.min(lightcraft_develop::MAX_POINT_COLORS)).filter(|p| !p.is_neutral()).count();
++    let rendition = crate::settings_for(&effective, req);
++    crate::check_brush_budget(src, info, &rendition, req)?;
++    let plan = crate::plan(src, info, &rendition, req);
++    let p = crate::prepare_cpu(&crate::Src::Borrowed(src), info, &plan, req, None, &mut None);
++    let (w, h) = (plan.w, plan.h);
++    let mut fp = FinishParams::new(FinishParamsInput {
++        settings: &plan.settings,
++        frame: &plan.frame,
++        info,
++        image_size: (w, h),
++        px_per_long: p.px_per_long,
++        air_pre: p.air,
++        hs_range: plan.hs_range,
++        space: req.space,
++        draft: req.quality == crate::Quality::Draft,
++        profile_look_applied: plan.profile_look_applied,
++    });
++    let ops = &mut fp.ops.ops;
++    ops.points.truncate(before);
++    ops.points.push(k);
++    let soft = PointsSoft::new(&p, &fp, false).ok_or("no samples")?;
++    let mixed = finish_with(&p, &fp, false, Stop::Color(ColorInput::Tools), |_, _, rgb| lab_to_lch(oklab_from_2020(soft.mixer.apply(rgb, 0., 0.))));
++    let (with, alone) = mixed.iter().zip(&soft.at).map(|(lch, soft)| points(&fp.ops.points, *lch, soft).1).unzip();
++    Ok([with, alone].map(|data| lightcraft_raster::Plane { width: w, height: h, data }))
++}
++
++/// CedarLabs (T081): the photo without its grain where the Point Color samples act, and the colour tools split around them.
++/// A sample is a colour averaged over a small preview ([`sample`]); pixel by pixel the grain of a scan leaves its range, so
++/// what it moved came out speckled and faded, more so the larger the output (as [`crate::masks::color_range_blur`] tells of
++/// colour ranges, whose blur this shares). Each pixel belongs to the range as much as the photo does there without its grain;
++/// a detail ([`own_share`]) as much as it does itself, if that is more: a wire against the sky keeps its colour's treatment,
++/// and the grain that happens to land in the range does not get it.
++pub(crate) struct PointsSoft {
++    /// Each output pixel's place without its grain: OkLab after the colour mixer, blurred.
++    pub at: Vec<[f32; 3]>,
++    mixer: craft_develop::colorops::ColorOps,
++    after: ColorOps,
++}
++
++impl PointsSoft {
++    /// `None` without samples.
++    pub fn new(p: &crate::Prepared, fp: &crate::finish::FinishParams, exact: bool) -> Option<PointsSoft> {
++        use crate::finish::{Stop, finish_with};
++        use lightcraft_raster::blur;
++        if fp.ops.points.is_empty() {
++            return None;
++        }
++        let mut mixer = fp.ops.ops.clone();
++        (mixer.points, mixer.bw, mixer.grading, mixer.vibrance, mixer.saturation) = (Vec::new(), None, None, 0., 0.);
++        let mut after = fp.ops.clone();
++        (after.ops.points, after.ops.mixer) = (Vec::new(), false);
++        let data = finish_with(p, fp, exact, Stop::Color(ColorInput::Tools), |_, _, rgb| {
++            lightcraft_color::perceptual::oklab_from_2020(mixer.apply(rgb, 0., 0.))
++        });
++        let lab = lightcraft_raster::Rgb32f { width: p.img.width, height: p.img.height, data };
++        let sigma = crate::masks::COLOR_RANGE_BLUR * p.px_per_long as f32;
++        let at = blur::gaussian_taps(&lab, &blur::gauss_taps(sigma)).data;
++        Some(PointsSoft { at, mixer, after })
++    }
++
++    /// [`ColorOps::apply`] of output pixel `i`.
++    pub fn apply(&self, ops: &ColorOps, i: usize, rgb: [f32; 3], local_sat: f32, local_hue: f32) -> [f32; 3] {
++        use lightcraft_color::perceptual::{lab_to_lch, lch_to_lab, oklab_from_2020, oklab_to_2020};
++        let lch = lab_to_lch(oklab_from_2020(self.mixer.apply(rgb, 0., 0.)));
++        let (lch, _) = points(&ops.points, lch, &self.at[i]);
++        self.after.apply(oklab_to_2020(lch_to_lab(lch)), local_sat, local_hue)
++    }
++}
++
++/// How far apart two OkLab colours are, as a colour range measures it (`masks::shape_alpha`).
++fn stray(a: [f32; 3], b: [f32; 3]) -> f32 {
++    ((a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2) + 0.25 * (a[0] - b[0]).powi(2)).sqrt()
++}
++
++/// CedarLabs (T081): how much a pixel counts on its own, 0..1, when it is further into the range of `k` than its surroundings
++/// (weight `ws`). It does when it is a detail and not its surroundings with grain on top: it strays from them by more than two
++/// shades of one colour do (a colour range's tolerance at the default Refine, or less for a narrower range). It also does when
++/// its surroundings are in the range in part: the grain did not take it there from outside.
++fn own_share(k: &PointK, ws: f32, away: f32) -> f32 {
++    let step = |a: f32, b: f32, x: f32| {
++        let t = ((x - a) / (b - a)).clamp(0., 1.);
++        t * t * (3. - 2. * t)
++    };
++    let tol = own_tolerance(k);
++    step(0.5 * tol, tol, away).max(step(0., 0.5, ws))
++}
++
++/// The tolerance of [`own_share`] (the GPU kernel's too): a colour range's at the default Refine for a sample with the default
++/// ranges (half-widths of 0.08 in chroma and 0.25 in lightness), and in proportion for a narrower one.
++pub fn own_tolerance(k: &PointK) -> f32 {
++    crate::masks::color_range_tolerance(50.) * (k.wc / 0.08).min(k.wl / 0.25).min(1.)
++}
++
++/// CedarLabs (T081): `lch` after the Point Color samples `ks`, and its weight in the last one's range: with its surroundings, and
++/// on its own. `soft` goes through the samples too, so each one sees both as the ones before it left them.
++fn points(ks: &[PointK], mut lch: [f32; 3], around: &[f32; 3]) -> ([f32; 3], (f32, f32)) {
++    use lightcraft_color::perceptual::{lab_to_lch, lch_to_lab};
++    let away = stray(lch_to_lab(lch), *around);
++    let mut soft = lab_to_lch(*around);
++    let mut last = (0., 0.);
++    for k in ks {
++        let (own, ws) = (k.weight(lch[0], lch[1], lch[2]), k.weight(soft[0], soft[1], soft[2]));
++        last = (ws + (own - ws).max(0.) * own_share(k, ws, away), own);
++        lch = point_shift(k, lch, last.0);
++        soft = point_shift(k, soft, ws);
++    }
++    (lch, last)
++}
++
++/// `PointK::apply` at a given weight.
++fn point_shift(k: &PointK, [l, c, h]: [f32; 3], w: f32) -> [f32; 3] {
++    use std::f32::consts::{PI, TAU};
++    if w <= 0. {
++        return [l, c, h];
++    }
++    let turn = (h - k.h + PI).rem_euclid(TAU) - PI;
++    let c = c + w * k.var * (c - k.c);
++    [l + w * (k.var * (l - k.l) + k.dl), (c * (1. + w * k.sat)).max(0.), h + w * (k.var * turn + k.dh)]
++}
++
+ /// The colour tools' parameters, resolved once per render (fields are read by the GPU kernel).
+ #[derive(Clone, Debug)]
+ pub struct ColorOps {
+@@ -141,10 +286,15 @@
+         if let Some((wheels, _, _)) = ops.grading.as_mut() {
+             wheels[3] = global_wheel(wheels[3], s.process.process());
+         }
++        // CedarLabs (T073): the shared tools now leave a mixer from colour mode out of a B&W photo (lightcraft#7141) whatever the
++        // process; until the revised V18 it moved the colours the B&W Mix weighs, and those photos keep it
++        if s.process.process() < crate::REVISED_V18 {
++            ops.mixer = !s.mixer.is_neutral();
++        }
+         // from process V18 the colour stage applies the mixer (`crate::mixer_stage`)
+-        ops.mixer &= s.process.process() < Process::V18;
++        ops.mixer &= s.process.process() < crate::REVISED_V18;
+         // and Colour Grading from its fitted model (`crate::grading_stage`), last, as the earlier grading
+-        if s.process.process() >= Process::V18 {
++        if s.process.process() >= crate::REVISED_V18 {
+             ops.grading = None;
+         }
+         ColorOps { ops, measured_grading: crate::grading_stage::GradingStage::new(s) }
+@@ -302,7 +452,7 @@
+         ops.ops.vibrance = 0.7;
+         ops.ops.saturation = -0.3;
+         for rgb in [[0.65, 0.1, 0.1], [0.1, 0.15, 0.5], [0.15, 0.22, 0.16]] {
+-            let [l, c, h] = ops.bw_input(rgb, 0.1, 1.8);
++            let [l, c, h] = ops.bw_input(rgb, 0.1, 1.8, None);
+             for (i, weight) in band_weights(h).into_iter().enumerate() {
+                 let mut bands = [0.; 8];
+                 bands[i] = 1.;
+diff -ruN a/src/curve_stage.rs b/src/curve_stage.rs
+--- a/src/curve_stage.rs
++++ b/src/curve_stage.rs
+@@ -272,8 +272,8 @@
+     /// would multiply the encoding table's error (about 2e-5 near black), while decoding comes after them and its table
+     /// is within 1e-7.
+     pub fn apply_preview(&self, d: [f32; 3]) -> [f32; 3] {
+-        let dec = crate::finish::srgb_decode_lut();
+-        self.apply_with(d, &linear_to_srgb, &|v| crate::finish::decode_srgb(dec, v))
++        // CedarLabs (T073): exact here too, as in 8bafed2: an 8-bit image of a photo already developed keeps every level
++        self.apply(d)
+     }
+ 
+     /// [`Self::apply`] with the sRGB transfer `encode` (linear to encoded) and `decode` (encoded to linear), both on [0, 1].
+diff -ruN a/src/default_tone.rs b/src/default_tone.rs
+--- a/src/default_tone.rs
++++ b/src/default_tone.rs
+@@ -13,7 +13,7 @@
+ use crate::default_tone_model as m;
+ use crate::tone::CameraTone;
+ use lightcraft_color::spline::MonotoneCurve;
+-use lightcraft_develop::{DevelopSettings, Process};
++use lightcraft_develop::DevelopSettings;
+ 
+ /// Exposure offsets per camera (make, model, stops) for a raw rendered through its Adobe Standard profile: the shift
+ /// of the curve that leaves the camera's unedited photos no brighter or darker on average than the reference renders
+@@ -30,7 +30,7 @@
+ 
+ /// The default curve of `info` under `s`: from process V18, for a raw whose profile has no tone curve.
+ pub fn for_source(s: &DevelopSettings, info: &SourceInfo) -> Option<CameraTone> {
+-    let v18 = s.process.process() >= Process::V18;
++    let v18 = s.process.process() >= crate::REVISED_V18;
+     curve(info.default_tone.filter(|_| v18 && info.raw)?)
+ }
+ 
+diff -ruN a/src/finish.rs b/src/finish.rs
+--- a/src/finish.rs
++++ b/src/finish.rs
+@@ -360,6 +360,8 @@
+     /// A curve-input sample ([`crate::curve_input`]) under V18 is taken where the curve stage reads: right after it, as
+     /// sRGB-encoded linear ProPhoto, before the colour tools and the output.
+     pub sample_at_curve_stage: bool,
++    /// CedarLabs (T073): the process has its mixer ahead of the curves (`crate::REVISED_V18`).
++    pub mixer_before_curves: bool,
+     /// Refine Saturation as 0..1 (1 = the curves' own saturation).
+     pub refine_sat: f32,
+     pub vig: Option<Vig>,
+@@ -482,6 +484,7 @@
+             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
+             mixer_stage: crate::mixer_stage::MixerStage::new(s),
+             sample_at_curve_stage: false,
++            mixer_before_curves: s.process.process() >= crate::REVISED_V18,
+             curve_stage: curve_stage_for(s, proraw.is_some()),
+             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
+             vig: if effects {
+@@ -617,7 +620,7 @@
+ /// those tones; easing on top of them left Shadows +50 and +100 too weak on held-out Panasonic S9 photos (tone error
+ /// 4.75 against Camera Raw, 3.27 linear; `docs/hs-range.md`).
+ pub fn tone_slider(value: f64, ease: f64, process: lightcraft_develop::Process) -> f32 {
+-    if process < lightcraft_develop::Process::V13 || process >= lightcraft_develop::Process::V18 {
++    if process < lightcraft_develop::Process::V13 || process >= crate::REVISED_V18 {
+         return (value / 100.0) as f32;
+     }
+     let a = (value / 100.0).clamp(-1.0, 1.0);
+@@ -908,6 +911,12 @@
+     let peak = fp.peak;
+     let hdr = peak > 1.0;
+     let to_pro = crate::light_v3::prophoto_matrices().0;
++    // CedarLabs (T081): the Point Color samples also see the photo without its grain (a colour probe is small enough not to have it)
++    let soft = if stop == Stop::Output { crate::colorops::PointsSoft::new(p, fp, exact) } else { None };
++    let colour = |i: usize, d: [f32; 3], sat: f32, hue: f32| match &soft {
++        Some(s) => s.apply(&fp.ops, i, d, sat, hue),
++        None => fp.ops.apply(d, sat, hue),
++    };
+     let mut out = vec![T::default(); w * h];
+     // the vignette splits into a column term and a row term, so each is computed once
+     let vig_fall = vig.as_ref().map(|v| VigFalloff::new(v, aspect));
+@@ -937,7 +946,8 @@
+             }
+ 
+             // --- the colour mixer's own input, ahead of V18's mixer stage and curves (a picker's sample)
+-            if stop == Stop::Color(crate::colorops::ColorInput::Mixer) {
++            // CedarLabs (T073): of a process with that stage; before, the mixer comes after the curves
++            if fp.mixer_before_curves && stop == Stop::Color(crate::colorops::ColorInput::Mixer) {
+                 *px = store(vx_u + x, vy_u + y, d);
+                 continue;
+             }
+@@ -957,7 +967,7 @@
+             // Only the B&W mix follows the mask's saturation and hue.
+             if let Stop::Color(input) = stop {
+                 let value = match input {
+-                    crate::colorops::ColorInput::Mixer => d,
++                    crate::colorops::ColorInput::Mixer | crate::colorops::ColorInput::Tools => d,
+                     crate::colorops::ColorInput::Point => fp.ops.apply(d, 0.0, 0.0),
+                     // The B&W probe needs the band angle even at zero chroma.
+                     crate::colorops::ColorInput::Bw => fp.ops.bw_input(d, l_sat, l_hue),
+@@ -966,7 +976,7 @@
+                 continue;
+             }
+             if !GLOBAL_ONLY {
+-                d = fp.ops.apply(d, l_sat, l_hue);
++                d = colour(i, d, l_sat, l_hue);
+             }
+             if let Some((dir, amt)) = local.tint {
+                 let lab = lightcraft_color::perceptual::oklab_from_2020(d);
+@@ -1698,6 +1708,7 @@
+ /// 1e-7 of the exact one, and several times faster than `powf`. (The same interpolation as [`encode_srgb`], on the
+ /// decoding table.)
+ #[inline]
++#[allow(dead_code)] // CedarLabs (T073): see `CurveStage::apply_preview`
+ pub(crate) fn decode_srgb(lut: &[f32; SRGB_LUT_N + 1], v: f32) -> f32 {
+     encode_srgb(lut, v)
+ }
+diff -ruN a/src/grading_stage.rs b/src/grading_stage.rs
+--- a/src/grading_stage.rs
++++ b/src/grading_stage.rs
+@@ -12,7 +12,7 @@
+ //! The wheels act on the same input colour and their changes add. The stage replaces the grading of V17 and earlier at the end of
+ //! [`crate::colorops::ColorOps`], in the same place.
+ 
+-use lightcraft_develop::{ColorGrading, DevelopSettings, Process, Wheel};
++use lightcraft_develop::{ColorGrading, DevelopSettings, Wheel};
+ 
+ use crate::grading_stage_model as m;
+ 
+@@ -147,7 +147,7 @@
+ impl GradingStage {
+     /// The stage for `s`: `None` before V18 or when Colour Grading is neutral.
+     pub fn new(s: &DevelopSettings) -> Option<GradingStage> {
+-        if s.process.process() < Process::V18 || s.grading.is_neutral() {
++        if s.process.process() < crate::REVISED_V18 || s.grading.is_neutral() {
+             return None;
+         }
+         let g: &ColorGrading = &s.grading;
+diff -ruN a/src/hs_range.rs b/src/hs_range.rs
+--- a/src/hs_range.rs
++++ b/src/hs_range.rs
+@@ -4,7 +4,6 @@
+ //! relative to the frame: on a photo with a wide tonal range it reaches further down and works harder. It takes the
+ //! frame's range from the base layer's percentiles ([`FrameRange`]). Shadows keeps V17's rule (`docs/hs-range.md`).
+ 
+-use lightcraft_develop::Process;
+ 
+ /// The base layer's tonal range in log₂ luminance (exposure included): its 2nd and 99th percentile.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -34,7 +33,7 @@
+ 
+ /// Whether `s` uses the frame's range: process V18 with Highlights, globally or in a visible mask.
+ pub fn wanted(s: &lightcraft_develop::DevelopSettings) -> bool {
+-    let v18 = s.process.process() >= Process::V18;
++    let v18 = s.process.process() >= crate::REVISED_V18;
+     v18 && (s.light.highlights != 0.0 || s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.highlights != 0.0))
+ }
+ 
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -73,6 +73,11 @@
+ pub mod straighten;
+ pub mod tone;
+ pub mod transform;
++
++/// CedarLabs (T073): what Lightcraft added to process V18 after the revision whose documents CedarLabs saved as V19 (its
++/// colour mixer, Colour Grading, frame-relative Highlights, linear Shadows and default base curve) starts here, at the first
++/// process number published after it, so those photos keep their look. V18 was not in a Lightcraft release until 0.24.0.
++pub const REVISED_V18: lightcraft_develop::Process = lightcraft_develop::Process::V22;
+ pub mod upright;
+ pub mod visualize;
+ 
+diff -ruN a/src/masks.rs b/src/masks.rs
+--- a/src/masks.rs
++++ b/src/masks.rs
+@@ -655,11 +655,14 @@
+             // (a settings value built in code can skip the deserializer's cap: cost is pixels x samples)
+             let samples: Vec<[f32; 3]> =
+                 samples.iter().take(lightcraft_develop::MAX_COLOR_RANGE_SAMPLES).map(|s| [s[0] as f32, s[1] as f32, s[2] as f32]).collect();
++            let lab = img.map(|c| lightcraft_color::perceptual::oklab_from_2020(tonemap_for_select(c.map(|v| v * gain))));
++            // CedarLabs (T072): each pixel as it is or without its grain ([`color_range_blur`]), whichever is nearer
++            let soft = lightcraft_raster::blur::gaussian(&lab, color_range_blur(frame, w));
+             for_rows(&mut out.data, w, |y, row| {
+-                let Some(src) = img.data.get(y * w..y * w + row.len()) else { return };
+-                for (v, c) in row.iter_mut().zip(src) {
+-                    let lab = lightcraft_color::perceptual::oklab_from_2020(tonemap_for_select(c.map(|v| v * gain)));
+-                    let d = samples.iter().map(|s| color_range_distance(lab, *s)).fold(f32::MAX, f32::min);
++                let at = y * w..y * w + row.len();
++                let (Some(lab), Some(soft)) = (lab.data.get(at.clone()), soft.data.get(at)) else { return };
++                for (v, (lab, soft)) in row.iter_mut().zip(lab.iter().zip(soft)) {
++                    let d = samples.iter().flat_map(|s| [lab, soft].map(|c| color_range_distance(*c, *s))).fold(f32::MAX, f32::min);
+                     *v = 1.0 - smooth(tol * 0.5, tol, d);
+                 }
+             });
+@@ -910,6 +913,19 @@
+ pub fn color_range_tolerance(refine: f64) -> f32 {
+     0.015 + 0.06 * (refine / 100.0).clamp(0.0, 1.0) as f32
+ }
++
++/// CedarLabs (T072): sigma, in output pixels, of the blur that takes the grain out of the photo for a colour range (CPU here,
++/// the GPU's `masks` too): 3 px of a view 2560 px long. A colour range compares each pixel with a sample averaged over a small
++/// preview ([`crate::color_range_sample`]), and pixel by pixel the grain of a scan leaves the tolerance: a flat area came out
++/// speckled, more so the larger the output, down to half of it at full size. The blur goes with the photo, not with the output
++/// or the crop, and averages in OkLab (in linear light the grain of a converted negative shifts the mean: full size and
++/// preview came 5 % apart), so a preview and an export select the same. The unblurred pixel counts too: on its own the blur
++/// lost anything thin (a branch, a letter), and with both nothing is selected less than before.
++pub fn color_range_blur(frame: &Frame, w: usize) -> f32 {
++    COLOR_RANGE_BLUR * frame_px(frame, w)
++}
++
++pub(crate) const COLOR_RANGE_BLUR: f32 = 3.0 / 2560.0;
+ 
+ /// A brush stroke resolved to output pixels: dab centres (spacing r/4 along the path), radius,
+ /// hard-core radius, flow and density (0..1), and whether it erases.
+diff -ruN a/src/mixer_stage.rs b/src/mixer_stage.rs
+--- a/src/mixer_stage.rs
++++ b/src/mixer_stage.rs
+@@ -15,7 +15,7 @@
+ //! ([`crate::curve_stage`]). It replaces the mixer of V17 and earlier in [`crate::colorops::ColorOps`].
+ 
+ use lightcraft_color::perceptual::{lab_to_lch, lch_to_lab, oklab_from_2020, oklab_to_2020};
+-use lightcraft_develop::{DevelopSettings, Process, Treatment};
++use lightcraft_develop::{DevelopSettings, Treatment};
+ 
+ use crate::mixer_stage_model as m;
+ 
+@@ -134,7 +134,7 @@
+     /// colour stage; its colour mixer sliders are not shown and must not change the render.
+     pub fn new(s: &DevelopSettings) -> Option<MixerStage> {
+         let bw = s.treatment == Treatment::Bw || s.profile.id == "lc.mono" || s.profile.id.starts_with("lc.bw.");
+-        if s.process.process() < Process::V18 || bw {
++        if s.process.process() < crate::REVISED_V18 || bw {
+             return None;
+         }
+         let sliders: Vec<(usize, f32)> = s.mixer.bands().iter().flat_map(|b| [b.hue, b.sat, b.lum]).enumerate().map(|(i, v)| (i, v as f32)).collect();
+diff -ruN a/src/visualize.rs b/src/visualize.rs
+--- a/src/visualize.rs
++++ b/src/visualize.rs
+@@ -18,6 +18,7 @@
+ //!   detail band sharpening works on (Radius / Detail) and the sharpening mask (Masking). The
+ //!   sharpening views read the render's own detail planes ([`sharpen_plane`]).
+ 
++use rayon::prelude::*;
+ use std::borrow::Cow;
+ 
+ use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
+@@ -362,10 +363,12 @@
+     let masking = (s.detail.sharpen_masking / 100.0).clamp(0.0, 1.0) as f32;
+     let limit = crate::finish::sharpen_limit(s.detail.sharpen_detail);
+     let mask = o == Overlay::SharpenMask;
++    // CedarLabs (T088): shared out among the cores, as every other per-pixel pass here; each value depends only on its own pixel.
+     let data = log_l
+         .data
+-        .iter()
++        .par_iter()
+         .zip(&blur.data)
++        .with_min_len(1 << 14)
+         .map(|(l, b)| {
+             let det = l - b;
+             if !mask {
+@@ -581,7 +584,7 @@
+             let lin = [lut[px[0] as usize], lut[px[1] as usize], lut[px[2] as usize]];
+             let c = std::array::from_fn(|r| m[r][0] * lin[0] + m[r][1] * lin[1] + m[r][2] * lin[2]);
+             let [_, chroma, hue] = lab_to_lch(oklab_from_2020(c));
+-            let a = if process >= Process::V18 {
++            let a = if process >= crate::REVISED_V18 {
+                 crate::mixer_stage::band_weight(band, f64::from(hue).to_degrees()) as f32
+             } else {
+                 band_weights(hue)[band] * if sat { 1.0 } else { (chroma / 0.12).min(1.0) }

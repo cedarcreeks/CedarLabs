@@ -4,6 +4,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
 use cedar_bridge::*;
+use cedar_develop::{Develop, Document, Material, StandardSpace};
 use cedar_engine::codec::{ExportFormat, encode};
 use cedar_engine::icc::srgb_profile;
 use cedar_engine::tone::{RenderBuffer, RenderData};
@@ -15,6 +16,36 @@ fn dir() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("cedar-ffi-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+/// La interpretación que pregunta la app, contra la del documento: cada material, con «Avanzado» y con un perfil asignado (T071).
+#[test]
+fn la_interpretacion_por_la_frontera_es_la_del_documento() {
+    let lee = |d: &Document| -> serde_json::Value {
+        let (t, mut j) = (c(&d.to_json()), ptr::null_mut());
+        assert_eq!(unsafe { cedar_develop_interpretation_json(t.as_ptr(), &mut j, ptr::null_mut()) }, CEDAR_OK);
+        serde_json::from_str(&take(j)).unwrap()
+    };
+    for (m, id) in [
+        (Material::Digital, "digital"),
+        (Material::NegativeBw, "negative_bw"),
+        (Material::NegativeColour, "negative_colour"),
+        (Material::PositiveColour, "positive_colour"),
+    ] {
+        let d = Develop::neutral().with_material(m).unwrap();
+        assert_eq!(lee(&d.clone().into()), serde_json::json!({ "material": id, "asignado": null, "avanzado": false }));
+        let a = d.with_assign(Some(StandardSpace::AdobeRgb)).unwrap();
+        assert_eq!(lee(&a.into()), serde_json::json!({ "material": id, "asignado": "adobe_rgb", "avanzado": false }));
+    }
+    let d = Develop::neutral().with_material(Material::NegativeColour).unwrap().with_negative_advanced(true).unwrap();
+    assert_eq!(lee(&d.into())["avanzado"], true);
+    // uno de 0.1 no tiene interpretación: es un error, no «digital»
+    let (t, mut j) = (c("{\"schema\":1}"), ptr::null_mut());
+    assert_eq!(
+        unsafe { cedar_develop_interpretation_json(t.as_ptr(), &mut j, ptr::null_mut()) },
+        CEDAR_ERR_INVALID_EDIT
+    );
+    assert!(j.is_null());
 }
 
 /// La versión que enseña la app es la que el motor apunta en cada documento.
@@ -746,7 +777,12 @@ fn pegar_por_secciones_por_la_frontera() {
     assert_eq!(unsafe { cedar_develop_groups_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
     let g: serde_json::Value = serde_json::from_str(&take(j)).unwrap();
     let g = g.as_array().unwrap();
-    assert_eq!(g.len(), 22);
+    assert_eq!(g.len(), 23);
+    let medida = g.last().unwrap();
+    assert_eq!(
+        *medida,
+        serde_json::json!({"id": "negativeMeasurement", "nombre": "Medida del escaneo", "porDefecto": false})
+    );
     assert_eq!(g[0], serde_json::json!({"id": "profile", "nombre": "Perfil", "porDefecto": true}));
     let recorte = g.iter().find(|x| x["id"] == "crop").unwrap();
     assert_eq!((recorte["nombre"].as_str(), recorte["porDefecto"].as_bool()), (Some("Recorte"), Some(false)));
@@ -777,7 +813,11 @@ fn pegar_por_secciones_por_la_frontera() {
     let bn = c("negative_bw");
     assert_eq!(unsafe { cedar_develop_with_material(origen.as_ptr(), bn.as_ptr(), &mut j, ptr::null_mut()) }, CEDAR_OK);
     let negativo = c(&take(j));
-    assert_eq!(pegar(&neutro, &negativo, r#"["negative", "light"]"#, &mut j, ptr::null_mut()), (CEDAR_OK, true));
+    for solo in [r#"["negative"]"#, r#"["negativeMeasurement"]"#] {
+        assert_eq!(pegar(&neutro, &negativo, solo, &mut j, ptr::null_mut()), (CEDAR_OK, true), "{solo}");
+        assert_eq!(take(j), neutro.to_str().unwrap(), "{solo}");
+    }
+    assert_eq!(pegar(&neutro, &negativo, r#"["convertNegative", "light"]"#, &mut j, ptr::null_mut()), (CEDAR_OK, true));
     let doc = take(j);
     let p: serde_json::Value = serde_json::from_str(&doc).unwrap();
     assert_eq!(p["interpretation"]["material"], "digital");
@@ -1439,6 +1479,102 @@ fn la_forma_completa_de_una_receta_por_la_frontera() {
     take(e);
 }
 
+/// Las máscaras por la frontera (T069, M2): crear, ajustar la elegida, elegir y borrar; una orden mala no toca ni el
+/// documento ni la elegida; y los deslizadores de cada material.
+#[test]
+fn las_mascaras_por_la_frontera() {
+    let (mut j, mut e) = (ptr::null_mut(), ptr::null_mut());
+    assert_eq!(unsafe { cedar_develop_default_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
+    let neutro = c(&take(j));
+    let orden = |doc: &CString, activa: i64, o: &str, p: &str| {
+        let (o, p) = (c(o), c(p));
+        let (mut j, mut a) = (ptr::null_mut(), -7);
+        let r = unsafe {
+            cedar_develop_mask(
+                doc.as_ptr(),
+                3000,
+                2000,
+                activa,
+                o.as_ptr(),
+                p.as_ptr(),
+                &mut j,
+                &mut a,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(r, CEDAR_OK);
+        (c(&take(j)), a)
+    };
+    let mascaras = |d: &CString| {
+        let v: serde_json::Value = serde_json::from_str(d.to_str().unwrap()).unwrap();
+        v["develop"]["masks"].as_array().cloned().unwrap_or_default()
+    };
+    let (una, a) = orden(&neutro, -1, "mask.add", r#"{"kind": "radial", "name": "Cara"}"#);
+    let m = mascaras(&una);
+    assert_eq!((m.len(), &m[0]["name"], a), (1, &serde_json::json!("Cara"), m[0]["id"].as_i64().unwrap()));
+    let (dos, b) = orden(&una, a, "mask.add", r#"{"kind": "linear"}"#);
+    assert_ne!(a, b);
+    // sin decir cuál, a la elegida que se le da; no a la última
+    let (clara, sigue) = orden(&dos, a, "mask.adjust", r#"{"values": {"exposure": 1.5}}"#);
+    let m = mascaras(&clara);
+    assert_eq!((&m[0]["adjust"]["exposure"], &m[1]["adjust"]["exposure"], sigue), (&1.5.into(), &0.0.into(), a));
+    assert_eq!(orden(&clara, a, "mask.select", &format!(r#"{{"id": {b}}}"#)).1, b);
+    let (ninguna, sin) = orden(&clara, a, "mask.deleteAll", "{}");
+    assert_eq!((mascaras(&ninguna).len(), sin), (0, -1));
+
+    for (activa, o, p) in [
+        (-1, "mask.adjust", r#"{"values": {}}"#),
+        (a, "mask.nada", "{}"),
+        (a, "mask.add", r#"{"kind": "sky"}"#),
+        (a, "mask.add", "{roto"),
+        (i64::MAX, "mask.invert", "{}"),
+    ] {
+        let (o_, p_, mut elegida) = (c(o), c(p), -7);
+        j = ptr::null_mut();
+        let r = unsafe {
+            cedar_develop_mask(dos.as_ptr(), 3000, 2000, activa, o_.as_ptr(), p_.as_ptr(), &mut j, &mut elegida, &mut e)
+        };
+        let (codigo, msg) = error_de(r, e);
+        assert_eq!((codigo, j.is_null(), elegida), (CEDAR_ERR_INVALID_EDIT, true, -7), "{o} {p}: {msg}");
+    }
+
+    // la lista para la app: sin trazos, con el valor de cada deslizador por su id
+    let (pintada, _) = orden(&clara, b, "mask.brushStroke", r#"{"points": [[0.1, 0.1], [0.2, 0.2]], "size": 0.05}"#);
+    j = ptr::null_mut();
+    assert_eq!(unsafe { cedar_develop_masks_json(pintada.as_ptr(), &mut j, ptr::null_mut()) }, CEDAR_OK);
+    let v: serde_json::Value = serde_json::from_str(&take(j)).unwrap();
+    let clases = |i: usize| -> Vec<String> {
+        v[i]["partes"].as_array().unwrap().iter().map(|p| p["clase"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(
+        (v.as_array().unwrap().len(), clases(0), clases(1)),
+        (2, vec!["radial".into()], vec!["linear".into(), "brush".into()])
+    );
+    assert_eq!((&v[0]["nombre"], &v[0]["visible"], &v[0]["invertida"]), (&"Cara".into(), &true.into(), &false.into()));
+    assert_eq!((v[0]["id"].as_i64(), v[1]["id"].as_i64()), (Some(a), Some(b)));
+    let ajustes = v[0]["ajustes"].as_object().unwrap();
+    assert_eq!(
+        (ajustes.len(), &ajustes["mascara.exposure"], &ajustes["mascara.contrast"]),
+        (18, &1.5.into(), &0.0.into())
+    );
+
+    let ids = |material: &str| {
+        let (m, mut j) = (c(material), ptr::null_mut());
+        assert_eq!(unsafe { cedar_develop_mask_controls_json(m.as_ptr(), &mut j, ptr::null_mut()) }, CEDAR_OK);
+        let v: serde_json::Value = serde_json::from_str(&take(j)).unwrap();
+        v.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let (digital, bn) = (ids("digital"), ids("negative_bw"));
+    assert_eq!((digital.len(), digital[0].as_str()), (18, "mascara.exposure"));
+    assert_eq!(
+        digital.iter().filter(|i| !bn.contains(i)).collect::<Vec<_>>(),
+        ["mascara.saturation", "mascara.hue", "mascara.defringe"]
+    );
+    let malo = c("acuarela");
+    let (codigo, msg) = error_de(unsafe { cedar_develop_mask_controls_json(malo.as_ptr(), &mut j, &mut e) }, e);
+    assert_eq!(codigo, CEDAR_ERR_INVALID_EDIT, "{msg}");
+}
+
 /// El recorte por la frontera (I13.5, G1): una orden con sus parámetros devuelve el documento recortado; una orden
 /// desconocida, unos parámetros malos o un JSON roto, `CEDAR_ERR_INVALID_EDIT`; y la lista de proporciones, en su orden.
 #[test]
@@ -1633,6 +1769,206 @@ fn la_vista_del_recorte_por_la_frontera() {
     }
 }
 
+/// T069, M3: dibujar un degradado de un arrastre, cogerlo de un clic, moverlo y verlo en rojo, por la frontera.
+#[test]
+fn las_manos_de_las_mascaras_por_la_frontera() {
+    let (mut j, mut e) = (ptr::null_mut(), ptr::null_mut());
+    assert_eq!(unsafe { cedar_develop_default_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
+    let neutro = c(&take(j));
+    let arrastra = |doc: &CString, activa: i64, g: &str| {
+        let (g, mut j, mut a, mut e) = (c(g), ptr::null_mut(), -7, ptr::null_mut());
+        let r = unsafe { cedar_develop_mask_drag(doc.as_ptr(), 64, 48, activa, g.as_ptr(), &mut j, &mut a, &mut e) };
+        if r == CEDAR_OK { Ok((c(&take(j)), a)) } else { Err((error_de(r, e).0, j.is_null(), a)) }
+    };
+    let toca = |doc: &CString, activa: i64, x: f64, y: f64| -> serde_json::Value {
+        let mut j = ptr::null_mut();
+        let r = unsafe {
+            cedar_develop_mask_hit_json(doc.as_ptr(), 64, 48, activa, x, y, 640.0, 480.0, 10.0, &mut j, ptr::null_mut())
+        };
+        assert_eq!(r, CEDAR_OK);
+        serde_json::from_str(&take(j)).unwrap()
+    };
+    let asas = |doc: &CString| -> Vec<serde_json::Value> {
+        let mut j = ptr::null_mut();
+        assert_eq!(unsafe { cedar_develop_masks_view_json(doc.as_ptr(), 64, 48, &mut j, ptr::null_mut()) }, CEDAR_OK);
+        let v: serde_json::Value = serde_json::from_str(&take(j)).unwrap();
+        v[0]["partes"][0]["asas"].as_array().unwrap().iter().map(|a| a["en"].clone()).collect()
+    };
+    let nueva = r#"{"desde": [0.25, 0.5], "hasta": [0.75, 0.5], "dibujar": {"kind": "linear", "name": "Cielo"}}"#;
+    let (una, id) = arrastra(&neutro, -1, nueva).unwrap();
+    assert_eq!(
+        asas(&una),
+        [serde_json::json!([0.5, 0.5]), serde_json::json!([0.25, 0.5]), serde_json::json!([0.75, 0.5])]
+    );
+    let final_ = toca(&una, id, 0.76, 0.5);
+    assert_eq!(final_, serde_json::json!({"mascara": id, "parte": 0, "asa": 2}));
+    assert!(toca(&una, -1, 0.76, 0.5).is_null(), "sin elegir, sólo su centro");
+    let (dos, sigue) =
+        arrastra(&una, id, &format!(r#"{{"desde": [0.75, 0.5], "hasta": [0.75, 0.25], "agarre": {final_}}}"#)).unwrap();
+    assert_eq!((asas(&dos)[2].clone(), sigue), (serde_json::json!([0.75, 0.25]), id));
+    // con `op`, otra parte de la elegida: no una máscara más
+    let parte = r#"{"desde": [0.5, 0.5], "hasta": [0.6, 0.6], "dibujar": {"kind": "radial", "op": "subtract"}}"#;
+    let (tres, _) = arrastra(&dos, id, parte).unwrap();
+    let v: serde_json::Value = serde_json::from_str(tres.to_str().unwrap()).unwrap();
+    let m = v["develop"]["masks"].as_array().unwrap();
+    assert_eq!(
+        (m.len(), m[0]["components"].as_array().unwrap().len(), &m[0]["name"]),
+        (1, 2, &serde_json::json!("Cielo"))
+    );
+    for roto in [
+        r#"{"desde": [0, 0], "hasta": [1, 1]}"#.to_string(),
+        format!(r#"{{"desde": [0, 0], "hasta": [1, 1], "agarre": {final_}, "dibujar": {{"kind": "linear"}}}}"#),
+        r#"{"desde": [0, 0], "hasta": [1, 1], "dibujar": {"kind": "sky"}}"#.into(),
+        r#"{"desde": [0], "hasta": [1, 1], "dibujar": {"kind": "linear"}}"#.into(),
+        r#"{"desde": [0, 0], "hasta": [1, 1], "agarre": {"mascara": 40, "parte": 0, "asa": 1}}"#.into(),
+    ] {
+        assert_eq!(arrastra(&una, id, &roto).unwrap_err(), (CEDAR_ERR_INVALID_EDIT, true, -7), "{roto}");
+    }
+
+    // el pincel: una máscara nueva con su nombre, otro trazo en ella y un error que no deja nada
+    let pinta = |doc: &CString, activa: i64, trazo: &str| {
+        let (mut j, mut e, mut a) = (ptr::null_mut(), ptr::null_mut(), -7i64);
+        let g = c(trazo);
+        let r = unsafe { cedar_develop_mask_paint(doc.as_ptr(), 64, 48, activa, g.as_ptr(), &mut j, &mut a, &mut e) };
+        if r == CEDAR_OK { Ok((c(&take(j)), a)) } else { Err((error_de(r, e).0, j.is_null(), a)) }
+    };
+    let trazos = |doc: &CString| -> serde_json::Value {
+        let v: serde_json::Value = serde_json::from_str(doc.to_str().unwrap()).unwrap();
+        v["develop"]["masks"][0].clone()
+    };
+    let (p1, id1) =
+        pinta(&neutro, -1, r#"{"points": [[0.25, 0.5], [0.75, 0.5]], "size": 4, "name": "Pincel"}"#).unwrap();
+    let (p2, id2) = pinta(&p1, id1, r#"{"points": [[0.5, 0.25]], "size": 0.1, "erase": true}"#).unwrap();
+    let m = trazos(&p2);
+    let s = m["components"][0]["shape"]["strokes"].as_array().unwrap();
+    assert_eq!((id1, id2, &m["name"], s.len()), (1, 1, &serde_json::json!("Pincel"), 2));
+    assert_eq!(
+        (&s[0]["points"], &s[1]["erase"]),
+        (&serde_json::json!([{"x": 0.25, "y": 0.5}, {"x": 0.75, "y": 0.5}]), &serde_json::json!(true))
+    );
+    for roto in
+        ["[]", "{}", r#"{"points": []}"#, r#"{"points": [[0.5]]}"#, "no", r#"{"points": [[0, 0]], "op": "xor"}"#]
+    {
+        assert_eq!(pinta(&una, id, roto).unwrap_err(), (CEDAR_ERR_INVALID_EDIT, true, -7), "{roto}");
+    }
+    let mut radio = 0.0;
+    assert_eq!(unsafe { cedar_develop_brush_radius(neutro.as_ptr(), 64, 48, &mut radio, ptr::null_mut()) }, CEDAR_OK);
+    assert_eq!(radio, 1.0, "la foto entera a lo ancho: el lado largo es la vista");
+
+    let ruta = dir().join("manos.tif");
+    tiff(&ruta);
+    let s = open(&ruta);
+    // los rangos: el cuentagotas pone una máscara con su nombre, otra parte en ella, y sus deslizadores la cambian
+    let pincha = |doc: &CString, activa: i64, x: f64, p: &str| {
+        let (mut j, mut e, mut a) = (ptr::null_mut(), ptr::null_mut(), -7i64);
+        let g = c(p);
+        let r =
+            unsafe { cedar_session_pick_range(s, doc.as_ptr(), activa, x, 0.5, g.as_ptr(), &mut j, &mut a, &mut e) };
+        if r == CEDAR_OK { Ok((c(&take(j)), a)) } else { Err((error_de(r, e).0, j.is_null(), a)) }
+    };
+    let desliza = |doc: &CString, id: i64, k: u32, campo: &str, v: f64| {
+        let (mut j, mut e) = (ptr::null_mut(), ptr::null_mut());
+        let g = c(campo);
+        let r = unsafe { cedar_develop_mask_range(doc.as_ptr(), id, k, g.as_ptr(), v, &mut j, &mut e) };
+        if r == CEDAR_OK { Ok(c(&take(j))) } else { Err((error_de(r, e).0, j.is_null())) }
+    };
+    let (r1, id1) = pincha(&neutro, -1, 0.5, r#"{"clase": "colorRange", "name": "Color 1"}"#).unwrap();
+    let (r2, id2) = pincha(&r1, id1, 0.5, r#"{"clase": "luminanceRange", "op": "intersect"}"#).unwrap();
+    let r3 = desliza(&desliza(&r2, 1, 0, "amplitud", 70.0).unwrap(), 1, 1, "hasta", 90.0).unwrap();
+    let m = trazos(&r3);
+    let forma = |k: usize| m["components"][k]["shape"].clone();
+    assert_eq!((id1, id2, &m["name"]), (1, 1, &serde_json::json!("Color 1")));
+    assert_eq!((&forma(0)["refine"], forma(0)["samples"].as_array().unwrap().len()), (&serde_json::json!(70.0), 1));
+    assert_eq!(
+        (&forma(1)["hi"], &m["components"][1]["op"]),
+        (&serde_json::json!(0.9), &serde_json::json!("intersect"))
+    );
+    for (x, p) in [(0.5, "no"), (0.5, "{}"), (1.5, r#"{"clase": "colorRange"}"#), (0.5, r#"{"parte": 7}"#)] {
+        assert_eq!(pincha(&r1, id1, x, p).unwrap_err(), (CEDAR_ERR_INVALID_EDIT, true, -7), "{p}");
+    }
+    for (id, k, campo) in [(-1, 0, "amplitud"), (1, 5, "amplitud"), (1, 0, "desde")] {
+        assert_eq!(desliza(&r1, id, k, campo, 1.0).unwrap_err(), (CEDAR_ERR_INVALID_EDIT, true), "{id}, {k}, {campo}");
+    }
+
+    // T071: cada color, el suyo; en el blanco nada baja de lo que hay en el rojo.
+    let pintada = |color: u32| unsafe {
+        let mut b = std::mem::MaybeUninit::<CedarImageBuffer>::zeroed();
+        let r = cedar_session_render_mask(
+            s,
+            una.as_ptr(),
+            id as u32,
+            color,
+            0,
+            ptr::null(),
+            b.as_mut_ptr(),
+            ptr::null_mut(),
+        );
+        assert_eq!(r, CEDAR_OK);
+        let b = b.assume_init();
+        assert_eq!((b.width, b.height, b.bits_per_component), (64, 48, 8));
+        let px = std::slice::from_raw_parts(b.data, b.len).to_vec();
+        cedar_buffer_free(b.owner);
+        px
+    };
+    let (roja, blanca) = (pintada(0), pintada(4));
+    assert!(roja != blanca && roja.iter().zip(&blanca).all(|(r, b)| b >= r), "el blanco no es blanco");
+    let mut b = std::mem::MaybeUninit::<CedarImageBuffer>::zeroed();
+    // T088: la de un control y la de las motas; un control sin vista, o una sensibilidad que no existe, se niegan.
+    let vista = |id: Option<&str>, n: u32| unsafe {
+        let (mut b, mut e) = (std::mem::MaybeUninit::<CedarImageBuffer>::zeroed(), ptr::null_mut());
+        let id = id.map(|i| std::ffi::CString::new(i).unwrap());
+        let r = match &id {
+            Some(i) => {
+                cedar_session_render_control(s, una.as_ptr(), i.as_ptr(), 0, ptr::null(), b.as_mut_ptr(), &mut e)
+            }
+            None => cedar_session_render_spots(s, una.as_ptr(), n, 0, ptr::null(), b.as_mut_ptr(), &mut e),
+        };
+        if r == 0 {
+            cedar_buffer_free(b.assume_init().owner);
+        } else {
+            cedar_string_free(e);
+        }
+        r
+    };
+    assert_eq!((vista(Some("light.exposure"), 0), vista(None, 50)), (0, 0));
+    assert_eq!((vista(Some("light.contrast"), 0), vista(None, 101)), (CEDAR_ERR_INVALID_EDIT, CEDAR_ERR_INVALID_EDIT));
+    for (mascara, color) in [(40, 0), (id as u32, 5)] {
+        let r = unsafe {
+            cedar_session_render_mask(s, una.as_ptr(), mascara, color, 0, ptr::null(), b.as_mut_ptr(), &mut e)
+        };
+        assert_eq!(error_de(r, e).0, CEDAR_ERR_INVALID_EDIT, "{mascara}, {color}");
+    }
+    unsafe { cedar_session_free(s) };
+}
+
+/// T097: «Recortar al fotograma» por la frontera, sobre la carta de Lightcraft, que no es un escaneo con margen: contesta por qué no, con
+/// el mismo documento, y de una foto digital es un error. Que lo halle se prueba en `cedar-develop/tests/fotograma.rs`.
+#[test]
+fn recortar_al_fotograma_por_la_frontera() {
+    let s = open(&std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/geometria/horizonte_m45.png"
+    )));
+    let (mut j, mut e) = (ptr::null_mut(), ptr::null_mut());
+    assert_eq!(unsafe { cedar_develop_default_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
+    let neutro = c(&take(j));
+    let code = unsafe { cedar_session_crop_to_frame(s, neutro.as_ptr(), &mut j, &mut e) };
+    assert_eq!(error_de(code, e).0, CEDAR_ERR_INVALID_EDIT);
+    let material = c("negative_colour");
+    assert_eq!(
+        unsafe { cedar_develop_with_material(neutro.as_ptr(), material.as_ptr(), &mut j, ptr::null_mut()) },
+        CEDAR_OK
+    );
+    let negativo = c(&take(j));
+    let mut e = ptr::null_mut();
+    let code = unsafe { cedar_session_crop_to_frame(s, negativo.as_ptr(), &mut j, &mut e) };
+    assert_eq!(code, CEDAR_OK, "{}", if e.is_null() { String::new() } else { take(e) });
+    let v: serde_json::Value = serde_json::from_str(&take(j)).unwrap();
+    assert!(["sin_base", "sin_borde", "no_cuadra"].contains(&v["reason"].as_str().expect("un motivo")), "{v}");
+    assert_eq!(v["doc"], serde_json::from_str::<serde_json::Value>(negativo.to_str().unwrap()).unwrap());
+    unsafe { cedar_session_free(s) };
+}
+
 /// G4 (I13.5, DT048): el «Auto» del ángulo y la perspectiva por la frontera, sobre una foto con el horizonte a 4,5° que
 /// baja hacia la derecha (`fixtures/geometria`): el ángulo, el documento con él en el recorte, la corrección guardada, la
 /// nota en español de un modo que corrige menos, y los errores.
@@ -1657,7 +1993,11 @@ fn el_auto_y_la_perspectiva_por_la_frontera() {
     assert_eq!(v["mode"], "vertical");
     assert_eq!(v["doc"]["develop"]["geometry"]["upright"], "vertical", "{v}");
     assert_eq!(v["doc"]["develop"]["geometry"]["upright_transform"], v["transform"], "{v}");
-    assert_eq!(v["nota"], "Sin corrección vertical: hay pocas líneas rectas. En su lugar, se niveló la foto.", "{v}");
+    assert_eq!(
+        v["nota"],
+        "Sin corrección vertical: hay pocas líneas rectas. En su lugar, se niveló la foto. Prueba con «Guiada»: dibuja dos líneas sobre lo que debería ser vertical.",
+        "{v}"
+    );
     assert!(v["note"].as_str().unwrap().starts_with("No vertical correction: too few straight lines."), "{v}");
     // Sin corrección, sin transformación ni nota.
     let p = c(r#"{"mode": "off"}"#);
@@ -1885,4 +2225,474 @@ fn muchos_valores_de_una_vez_son_los_de_uno_en_uno() {
         e,
     );
     assert_ne!(code, CEDAR_OK, "un puntero nulo con valores que escribir");
+}
+
+/// La perspectiva guiada por la frontera (T034): dos líneas dibujadas dejan la foto en ese modo, la vista las devuelve derechas, un
+/// clic coge un extremo o la línea, y mover y quitar dejan las que tocan. Un gesto desconocido, `CEDAR_ERR_INVALID_EDIT`.
+#[test]
+fn la_perspectiva_guiada_por_la_frontera() {
+    let (mut j, mut e) = (ptr::null_mut(), ptr::null_mut());
+    assert_eq!(unsafe { cedar_develop_default_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
+    let mut doc = take(j);
+    let gesto = |doc: &str, g: &str, j: &mut *mut c_char, e: *mut *mut c_char| {
+        let (doc, g) = (c(doc), c(g));
+        unsafe { cedar_develop_guide(doc.as_ptr(), 3000, 2000, g.as_ptr(), j, e) }
+    };
+    let vista = |doc: &str| -> Vec<[[f64; 2]; 2]> {
+        let (doc, mut j) = (c(doc), ptr::null_mut());
+        assert_eq!(
+            unsafe { cedar_develop_guides_view_json(doc.as_ptr(), 3000, 2000, &mut j, ptr::null_mut()) },
+            CEDAR_OK
+        );
+        serde_json::from_str(&take(j)).unwrap()
+    };
+    assert!(vista(&doc).is_empty());
+    for g in [r#"{"dibujar": [[0.25, 0.1], [0.3, 0.9]]}"#, r#"{"dibujar": [[0.75, 0.1], [0.7, 0.9]]}"#] {
+        assert_eq!(gesto(&doc, g, &mut j, ptr::null_mut()), CEDAR_OK);
+        doc = take(j);
+    }
+    let v = vista(&doc);
+    assert_eq!(v.len(), 2);
+    for l in &v {
+        assert!((l[0][0] - l[1][0]).abs() < 1e-9, "no quedó vertical: {l:?}");
+    }
+    let toca = |x: f64, y: f64| {
+        let (doc, mut j) = (c(&doc), ptr::null_mut());
+        let r = unsafe {
+            cedar_develop_guide_hit_json(doc.as_ptr(), 3000, 2000, x, y, 900.0, 600.0, 8.0, &mut j, ptr::null_mut())
+        };
+        assert_eq!(r, CEDAR_OK);
+        take(j)
+    };
+    assert_eq!(toca(v[1][1][0], v[1][1][1]), r#"{"linea":1,"extremo":1}"#);
+    assert_eq!(toca(v[0][0][0], 0.5), r#"{"linea":0,"extremo":null}"#);
+    assert_eq!(toca(0.5, 0.5), "null");
+    assert_eq!(
+        gesto(&doc, r#"{"mover": {"linea": 0, "extremo": 0}, "a": [0.2, 0.2]}"#, &mut j, ptr::null_mut()),
+        CEDAR_OK
+    );
+    assert_eq!(vista(&take(j)).len(), 2);
+    assert_eq!(gesto(&doc, r#"{"quitar": 0}"#, &mut j, ptr::null_mut()), CEDAR_OK);
+    assert_eq!(vista(&take(j)).len(), 1);
+    let (code, msg) = error_de(gesto(&doc, r#"{"borrar": 0}"#, &mut j, &mut e), e);
+    assert_eq!(code, CEDAR_ERR_INVALID_EDIT, "{msg}");
+}
+
+/// T079: «Auto», el balance automático y su cuentagotas, el de la cámara y sólo una parte, por la frontera.
+#[test]
+fn la_foto_se_pone_sola() {
+    let ruta = dir().join("dominante.tif");
+    // una rampa de grises con una dominante naranja y, en medio, un cuadro quemado
+    let data: Vec<u16> = (0..96 * 64)
+        .flat_map(|i| {
+            let (x, y) = (i % 96, i / 96);
+            if (40..56).contains(&x) && (24..40).contains(&y) {
+                return [65_535; 4];
+            }
+            let g = 0.08 + 0.35 * x as f64 / 95.0;
+            [(g * 1.12 * 65_535.0) as u16, (g * 65_535.0) as u16, (g * 0.80 * 65_535.0) as u16, 65_535]
+        })
+        .collect();
+    let buf = RenderBuffer { width: 96, height: 64, channels: 4, data: RenderData::U16(data) };
+    std::fs::write(&ruta, encode(&buf, &srgb_profile(), ExportFormat::Tiff16).unwrap()).unwrap();
+    let s = open(&ruta);
+    let (mut j, mut e) = (ptr::null_mut(), ptr::null_mut());
+    assert_eq!(unsafe { cedar_develop_default_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
+    let neutro = c(&take(j));
+    let auto = |doc: &CString, que: &str| {
+        let (que, mut j, mut e) = (c(que), ptr::null_mut(), ptr::null_mut());
+        let code = unsafe { cedar_session_auto(s, doc.as_ptr(), que.as_ptr(), &mut j, &mut e) };
+        if code == CEDAR_OK { Ok(c(&take(j))) } else { Err(error_de(code, e)) }
+    };
+    let v = |d: &CString| serde_json::from_str::<serde_json::Value>(d.to_str().unwrap()).unwrap();
+    let (de_fabrica, luz) = (v(&neutro), v(&auto(&neutro, "light").unwrap()));
+    assert!(
+        luz["develop"]["light"] != de_fabrica["develop"]["light"]
+            && luz["develop"]["wb"] == de_fabrica["develop"]["wb"]
+    );
+    let balance = auto(&neutro, "balance").unwrap();
+    assert!(v(&balance)["develop"]["wb"] != de_fabrica["develop"]["wb"]);
+    assert_eq!(v(&auto(&neutro, "bw_mix").unwrap())["develop"]["treatment"], "bw");
+    let (code, msg) = auto(&neutro, "magia").unwrap_err();
+    assert!(code == CEDAR_ERR_INVALID_EDIT && msg.contains("magia"), "{code} {msg}");
+
+    // el cuentagotas: lo pinchado, gris; en lo quemado, por qué no
+    let mut resto = 9.0;
+    assert_eq!(
+        unsafe { cedar_session_pick_balance(s, neutro.as_ptr(), 0.2, 0.5, 0.0, &mut j, &mut resto, &mut e) },
+        CEDAR_OK
+    );
+    let gris = c(&take(j));
+    assert_eq!(resto, -1.0, "cabía entera");
+    assert!(v(&gris)["develop"]["wb"]["temp"].as_f64().unwrap() < 6000.0, "{}", v(&gris)["develop"]["wb"]);
+    let code = unsafe { cedar_session_pick_balance(s, neutro.as_ptr(), 0.5, 0.5, 0.0, &mut j, &mut resto, &mut e) };
+    let (code, msg) = error_de(code, e);
+    assert!(code == CEDAR_ERR_INVALID_EDIT && msg.contains("quemada"), "{code} {msg}");
+    // lo que mide (T095): el lado que dice, y un tamaño que no hay, por qué no
+    let mut lado = 0;
+    assert_eq!(unsafe { cedar_session_balance_side(s, 0.0, &mut lado, &mut e) }, CEDAR_OK);
+    assert_eq!(lado, 17);
+    assert_eq!(unsafe { cedar_session_balance_side(s, 0.04, &mut lado, &mut e) }, CEDAR_OK);
+    assert!(lado != 17 && lado % 2 == 1, "{lado}");
+    let code = unsafe { cedar_session_pick_balance(s, neutro.as_ptr(), 0.2, 0.5, 0.5, &mut j, &mut resto, &mut e) };
+    let (code, msg) = error_de(code, e);
+    assert!(code == CEDAR_ERR_INVALID_EDIT && msg.contains("0,04"), "{code} {msg}");
+
+    // la mitad queda entre los dos; nada, el de antes; y el de la cámara vuelve
+    let parte = |q: f64| {
+        let mut j = ptr::null_mut();
+        let code = unsafe { cedar_develop_balance_partial(neutro.as_ptr(), gris.as_ptr(), q, &mut j, ptr::null_mut()) };
+        assert_eq!(code, CEDAR_OK);
+        v(&c(&take(j)))["develop"]["wb"].clone()
+    };
+    let t = |w: &serde_json::Value| w["temp"].as_f64().unwrap();
+    assert!(t(&parte(1.0)) < t(&parte(0.5)) && t(&parte(0.5)) < 6500.0, "{} {}", parte(1.0), parte(0.5));
+    assert_eq!(parte(0.0), de_fabrica["develop"]["wb"]);
+    assert_eq!(unsafe { cedar_develop_balance_as_shot(gris.as_ptr(), &mut j, ptr::null_mut()) }, CEDAR_OK);
+    assert_eq!(v(&c(&take(j))), de_fabrica);
+    unsafe { cedar_session_free(s) };
+}
+
+/// T080: la curva de puntos por la frontera: ponerla, dibujarla, su histograma y por dónde entra un punto de la foto.
+#[test]
+fn la_curva_de_puntos() {
+    let ruta = dir().join("rampa_curva.tif");
+    let data: Vec<u16> = (0..256 * 32).map(|i| (i % 256 * 257) as u16).flat_map(|v| [v, v, v, 65_535]).collect();
+    let buf = RenderBuffer { width: 256, height: 32, channels: 4, data: RenderData::U16(data) };
+    std::fs::write(&ruta, encode(&buf, &srgb_profile(), ExportFormat::Tiff16).unwrap()).unwrap();
+    let s = open(&ruta);
+    let mut j = ptr::null_mut();
+    assert_eq!(unsafe { cedar_develop_default_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
+    let neutro = c(&take(j));
+    let orden = |doc: &CString, orden: &str, p: &str| {
+        let (orden, p, mut j, mut e) = (c(orden), c(p), ptr::null_mut(), ptr::null_mut());
+        let code = unsafe { cedar_develop_curve(doc.as_ptr(), orden.as_ptr(), p.as_ptr(), &mut j, &mut e) };
+        if code == CEDAR_OK { Ok(c(&take(j))) } else { Err(error_de(code, e)) }
+    };
+    let vista = |doc: &CString| {
+        let mut j = ptr::null_mut();
+        assert_eq!(unsafe { cedar_develop_curve_json(doc.as_ptr(), &mut j, ptr::null_mut()) }, CEDAR_OK);
+        serde_json::from_str::<serde_json::Value>(&take(j)).unwrap()
+    };
+    let de_fabrica = vista(&neutro);
+    assert_eq!(de_fabrica["canales"].as_array().unwrap().len(), 4);
+    assert_eq!(de_fabrica["canales"][0]["linea"], serde_json::json!([[0.0, 0.0], [1.0, 1.0]]));
+    assert_eq!((&de_fabrica["zonas"], &de_fabrica["hecha"]), (&serde_json::Value::Null, &serde_json::json!("Linear")));
+
+    let puesta =
+        orden(&neutro, "develop.curve", r#"{"channel": "red", "points": [[0, 0], [0.5, 0.7], [1, 1]]}"#).unwrap();
+    let v = vista(&puesta);
+    assert_eq!(v["canales"][1]["puntos"], serde_json::json!([[0.0, 0.0], [0.5, 0.7], [1.0, 1.0]]));
+    assert!(v["canales"][1]["linea"].as_array().unwrap().len() > 8 && v["hecha"].is_null());
+    assert_eq!(orden(&puesta, "curve.reset", r#"{"channel": "red"}"#).unwrap(), neutro);
+    let fuerte = orden(&neutro, "curve.applyPreset", r#"{"name": "Strong Contrast"}"#).unwrap();
+    assert_eq!(vista(&fuerte)["hecha"], "Strong Contrast");
+    for (o, p) in [("develop.curve", "{}"), ("develop.curve", "no es json"), ("curve.fold", "{}")] {
+        let (code, msg) = orden(&neutro, o, p).unwrap_err();
+        assert_eq!(code, CEDAR_ERR_INVALID_EDIT, "{o} {p}: {msg}");
+    }
+
+    let (general, mal) = (c("master"), c("alfa"));
+    let mut h = [7u32; 257];
+    let mut e = ptr::null_mut();
+    let histo = |canal: &CString, h: *mut u32, e: &mut *mut c_char| unsafe {
+        cedar_session_curve_histogram(s, puesta.as_ptr(), canal.as_ptr(), h, e)
+    };
+    assert_eq!(histo(&general, h.as_mut_ptr(), &mut e), CEDAR_OK);
+    assert_eq!((h[..256].iter().sum::<u32>(), h[256]), (256 * 32, 7), "256 números y ni uno más");
+    let (code, msg) = error_de(histo(&mal, h.as_mut_ptr(), &mut e), e);
+    assert!(code == CEDAR_ERR_INVALID_EDIT && msg.contains("alfa"), "{code} {msg}");
+    assert_eq!(histo(&general, ptr::null_mut(), &mut e), CEDAR_ERR_INVALID_ARGUMENT);
+
+    let mut v = 0.0;
+    let mut entra = |x: f64| {
+        let code =
+            unsafe { cedar_session_curve_input(s, neutro.as_ptr(), general.as_ptr(), x, 0.5, &mut v, ptr::null_mut()) };
+        (code, v)
+    };
+    let (code, v) = entra(0.5);
+    assert!(code == CEDAR_OK && (v - 0.5).abs() < 0.01, "{v}");
+    assert_eq!(entra(1.5).0, CEDAR_ERR_INVALID_EDIT);
+    unsafe { cedar_session_free(s) };
+}
+
+/// T081: el color por punto y el arrastre sobre la foto, por la frontera.
+#[test]
+fn el_color_por_punto() {
+    let ruta = dir().join("carta_color.tif");
+    // cuatro franjas: rojo, verde, azul y gris
+    let franjas = [[52_000u16, 12_000, 9_000], [11_000, 42_000, 13_000], [10_000, 16_000, 50_000], [30_000; 3]];
+    let data: Vec<u16> = (0..256 * 32)
+        .flat_map(|i| {
+            let [r, g, b] = franjas[i % 256 / 64];
+            [r, g, b, 65_535]
+        })
+        .collect();
+    let buf = RenderBuffer { width: 256, height: 32, channels: 4, data: RenderData::U16(data) };
+    std::fs::write(&ruta, encode(&buf, &srgb_profile(), ExportFormat::Tiff16).unwrap()).unwrap();
+    let s = open(&ruta);
+    let mut j = ptr::null_mut();
+    assert_eq!(unsafe { cedar_develop_default_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
+    let neutro = c(&take(j));
+    let json = |t: &str| serde_json::from_str::<serde_json::Value>(t).unwrap();
+    let orden = |doc: &CString, orden: &str, p: &str| {
+        let (orden, p, mut j, mut e) = (c(orden), c(p), ptr::null_mut(), ptr::null_mut());
+        let code = unsafe { cedar_develop_color(doc.as_ptr(), orden.as_ptr(), p.as_ptr(), &mut j, &mut e) };
+        if code == CEDAR_OK { Ok(c(&take(j))) } else { Err(error_de(code, e)) }
+    };
+    let en = |doc: &CString, que: &str, x: f64| {
+        let (que, mut j, mut e) = (c(que), ptr::null_mut(), ptr::null_mut());
+        let code = unsafe { cedar_session_color_at(s, doc.as_ptr(), que.as_ptr(), x, 0.5, &mut j, &mut e) };
+        if code == CEDAR_OK { Ok(json(&take(j))) } else { Err(error_de(code, e)) }
+    };
+    let vista = |doc: &CString| {
+        let mut j = ptr::null_mut();
+        assert_eq!(unsafe { cedar_develop_point_colors_json(doc.as_ptr(), &mut j, ptr::null_mut()) }, CEDAR_OK);
+        json(&take(j))
+    };
+    assert_eq!(vista(&neutro), serde_json::json!({"puntos": [], "maximo": 8, "motivo": null}));
+
+    let rojo = en(&neutro, "point", 0.125).unwrap();
+    assert!(rojo["chroma"].as_f64().unwrap() > 0.1 && rojo["bandas"] == serde_json::json!([]), "{rojo}");
+    let puesto = orden(&neutro, "pointColor.pick", &rojo.to_string()).unwrap();
+    let v = vista(&puesto);
+    assert_eq!((v["puntos"].as_array().unwrap().len(), &v["puntos"][0]["neutro"]), (1, &serde_json::json!(true)));
+    assert_eq!(v["puntos"][0]["controles"][0]["id"], "pointColor.0.hueShift");
+    assert_eq!(orden(&puesto, "pointColor.delete", r#"{"index": 0}"#).unwrap(), neutro);
+
+    let verde = en(&neutro, "sat", 0.375).unwrap();
+    assert_eq!(verde["bandas"][0]["id"].as_str().map(|b| b.ends_with(".sat")), Some(true), "{verde}");
+    let mut p = verde.clone();
+    (p["target"], p["delta"]) = ("sat".into(), 10.0.into());
+    let arrastrado = orden(&neutro, "develop.targeted", &p.to_string()).unwrap();
+    assert_ne!(arrastrado, neutro);
+
+    for (que, x, motivo) in [("sat", 0.875, "gris"), ("brillo", 0.125, "brillo"), ("point", 1.5, "fuera")] {
+        let (code, msg) = en(&neutro, que, x).unwrap_err();
+        assert!(code == CEDAR_ERR_INVALID_EDIT && msg.contains(motivo), "{que} en {x}: {code} {msg}");
+    }
+    for (o, p) in [("pointColor.pick", "{}"), ("pointColor.pick", "no es json"), ("pointColor.fold", "{}")] {
+        let (code, msg) = orden(&neutro, o, p).unwrap_err();
+        assert_eq!(code, CEDAR_ERR_INVALID_EDIT, "{o} {p}: {msg}");
+    }
+
+    // lo que alcanza el rojo: él como está, y lo demás en gris
+    let mut b = std::mem::MaybeUninit::<CedarImageBuffer>::zeroed();
+    let r = unsafe {
+        cedar_session_render_point_range(s, puesto.as_ptr(), 0, 0, ptr::null(), b.as_mut_ptr(), ptr::null_mut())
+    };
+    assert_eq!(r, CEDAR_OK);
+    let b = unsafe { b.assume_init() };
+    assert_eq!((b.width, b.height), (256, 32));
+    let px = |b: &CedarImageBuffer, x: usize| {
+        let v = unsafe { std::slice::from_raw_parts(b.data, b.len) };
+        let i = 16 * b.bytes_per_row + x * 4;
+        [v[i], v[i + 1], v[i + 2]]
+    };
+    let (r, g) = (px(&b, 32), px(&b, 96));
+    assert!(r[0] > r[1].saturating_add(60) && g.iter().max().unwrap() - g.iter().min().unwrap() <= 2, "{r:?} {g:?}");
+    unsafe { cedar_buffer_free(b.owner) };
+    let mut e = ptr::null_mut();
+    let mut b = std::mem::MaybeUninit::<CedarImageBuffer>::zeroed();
+    let code =
+        unsafe { cedar_session_render_point_range(s, puesto.as_ptr(), 1, 0, ptr::null(), b.as_mut_ptr(), &mut e) };
+    assert_eq!(error_de(code, e).0, CEDAR_ERR_INVALID_EDIT);
+    unsafe { cedar_session_free(s) };
+}
+
+/// T083: una sección apagada, encendida y por defecto, por la frontera.
+#[test]
+fn una_seccion_apagada() {
+    let mut j = ptr::null_mut();
+    assert_eq!(unsafe { cedar_develop_default_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
+    let neutro = c(&take(j));
+    let (clave, mut j) = (c("light.exposure"), ptr::null_mut());
+    assert_eq!(unsafe { cedar_edit_set(neutro.as_ptr(), clave.as_ptr(), 1.0, &mut j, ptr::null_mut()) }, CEDAR_OK);
+    let claro = c(&take(j));
+    let orden = |doc: &CString, orden: &str, id: &str| {
+        let (orden, id, mut j, mut e) = (c(orden), c(id), ptr::null_mut(), ptr::null_mut());
+        let code =
+            unsafe { cedar_develop_section(doc.as_ptr(), 300, 200, orden.as_ptr(), id.as_ptr(), &mut j, &mut e) };
+        if code == CEDAR_OK { Ok(c(&take(j))) } else { Err(error_de(code, e)) }
+    };
+    let estado = |doc: &CString| {
+        let mut j = ptr::null_mut();
+        assert_eq!(unsafe { cedar_develop_sections_json(doc.as_ptr(), &mut j, ptr::null_mut()) }, CEDAR_OK);
+        serde_json::from_str::<serde_json::Value>(&take(j)).unwrap()
+    };
+    assert_eq!(estado(&claro)["luz"], serde_json::json!({"tocada": true, "apagada": false}));
+    assert_eq!(estado(&claro)["grano"], serde_json::json!({"tocada": false, "apagada": false}));
+    let off = orden(&claro, "section.off", "luz").unwrap();
+    assert_eq!(estado(&off)["luz"], serde_json::json!({"tocada": true, "apagada": true}));
+    assert_eq!(orden(&off, "section.on", "luz").unwrap(), claro);
+    assert_eq!(orden(&off, "section.reset", "luz").unwrap(), neutro);
+    for (o, id, dice) in [("section.off", "perfil", "perfil"), ("section.fold", "luz", "section.fold")] {
+        let (code, msg) = orden(&claro, o, id).unwrap_err();
+        assert!(code == CEDAR_ERR_INVALID_EDIT && msg.contains(dice), "{o} {id}: {msg}");
+    }
+    // con la geometría apagada, lo elegido en ella se sigue viendo, y la foto no se deforma
+    let (o, p, mut j) =
+        (c("develop.merge"), c(r#"{"settings": {"geometry": {"constrain_crop": true}}}"#), ptr::null_mut());
+    let code =
+        unsafe { cedar_develop_crop(neutro.as_ptr(), 300, 200, o.as_ptr(), p.as_ptr(), &mut j, ptr::null_mut()) };
+    assert_eq!(code, CEDAR_OK);
+    let off = orden(&c(&take(j)), "section.off", "geometria").unwrap();
+    let mut j = ptr::null_mut();
+    let code = unsafe { cedar_develop_crop_view_json(off.as_ptr(), 300, 200, &mut j, ptr::null_mut()) };
+    assert_eq!(code, CEDAR_OK);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&take(j)).unwrap()["restringir"], true);
+}
+
+/// T085: sumar a una de varias fotos, igualar su exposición y leer los datos de la toma.
+#[test]
+fn cada_una_desde_lo_suyo() {
+    let mut j = ptr::null_mut();
+    assert_eq!(unsafe { cedar_develop_default_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
+    let neutro = c(&take(j));
+    let suma = |doc: &CString, id: &str, cuanto: f64| {
+        let (id, mut j, mut tope, mut e) = (c(id), ptr::null_mut(), false, ptr::null_mut());
+        let code = unsafe { cedar_develop_add(doc.as_ptr(), id.as_ptr(), cuanto, &mut j, &mut tope, &mut e) };
+        if code == CEDAR_OK { Ok((c(&take(j)), tope)) } else { Err(error_de(code, e)) }
+    };
+    let valor = |doc: &CString, id: &str| {
+        let (id, mut v) = (c(id), 0.0);
+        assert_eq!(unsafe { cedar_edit_get(doc.as_ptr(), id.as_ptr(), &mut v, ptr::null_mut()) }, CEDAR_OK);
+        v
+    };
+    let (claro, tope) = suma(&neutro, "light.exposure", 1.5).unwrap();
+    assert_eq!((valor(&claro, "light.exposure"), tope), (1.5, false));
+    let (blanco, tope) = suma(&claro, "light.exposure", 4.0).unwrap();
+    assert_eq!((valor(&blanco, "light.exposure"), tope), (5.0, true));
+    let (code, msg) = suma(&neutro, "crop.angle", 1.0).unwrap_err();
+    assert!(code == CEDAR_ERR_INVALID_EDIT && msg.contains("crop.angle"), "{msg}");
+
+    let mut j = ptr::null_mut();
+    assert_eq!(unsafe { cedar_develop_addable_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
+    let lista: serde_json::Value = serde_json::from_str(&take(j)).unwrap();
+    for x in lista.as_array().unwrap() {
+        let (doc, tope) = suma(&claro, x["id"].as_str().unwrap(), x["paso"].as_f64().unwrap()).unwrap();
+        assert!(doc != claro && !tope, "{x}");
+    }
+
+    let toma = |f: &str| {
+        let ruta = c(&format!("{}/../../fixtures/{f}", env!("CARGO_MANIFEST_DIR")));
+        let (mut j, mut e) = (ptr::null_mut(), ptr::null_mut());
+        let code = unsafe { cedar_shot_json(ruta.as_ptr(), &mut j, &mut e) };
+        if code == CEDAR_OK { Ok(serde_json::from_str(&take(j)).unwrap()) } else { Err(error_de(code, e)) }
+    };
+    let t: serde_json::Value = toma("meta_camara.jpg").unwrap();
+    let luz = t["luz"].as_f64().unwrap();
+    assert!((luz - (0.004f64 * 400.0 / 64.0).log2()).abs() < 1e-9 && t["iso"] == 400 && t["f"] == 8.0, "{t}");
+    let nada = serde_json::json!({"exposicion": null, "f": null, "iso": null, "luz": null});
+    assert_eq!(toma("gris_16.png").unwrap(), nada);
+    assert!(toma("no_existe.jpg").is_err());
+
+    let iguala = |doc: &CString, luz: f64, su_luz: f64| {
+        let (mut j, mut tope, mut e) = (ptr::null_mut(), false, ptr::null_mut());
+        let code = unsafe {
+            cedar_develop_match_exposure(doc.as_ptr(), luz, claro.as_ptr(), su_luz, &mut j, &mut tope, &mut e)
+        };
+        if code == CEDAR_OK { Ok((c(&take(j)), tope)) } else { Err(error_de(code, e)) }
+    };
+    let (r, tope) = iguala(&neutro, luz + 1.0, luz).unwrap();
+    assert!((valor(&r, "light.exposure") - 0.5).abs() < 1e-9 && !tope);
+    assert_eq!(iguala(&neutro, f64::NAN, luz).unwrap_err().0, CEDAR_ERR_INVALID_EDIT);
+}
+
+/// T086: el punto, los medidores, sus marcas y los datos de la toma.
+#[test]
+fn leer_la_foto_por_la_frontera() {
+    let dir = dir();
+    let ruta = dir.join("leer.tif");
+    tiff(&ruta);
+    let s = open(&ruta);
+    let mut j = ptr::null_mut();
+    assert_eq!(unsafe { cedar_develop_default_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
+    let doc = c(&take(j));
+    let leer = |doc: &CString, x: f64, y: f64| {
+        let (mut j, mut e) = (ptr::null_mut(), ptr::null_mut());
+        let code = unsafe { cedar_session_read_point_json(s, doc.as_ptr(), x, y, &mut j, &mut e) };
+        if code == CEDAR_OK {
+            Ok(serde_json::from_str::<serde_json::Value>(&take(j)).unwrap())
+        } else {
+            Err(error_de(code, e))
+        }
+    };
+    // Sin una vista puesta no hay qué leer, y lo dice.
+    let (code, msg) = leer(&doc, 0.5, 0.5).unwrap_err();
+    assert!(code == CEDAR_ERR_INVALID_EDIT && msg.contains("no se está enseñando"), "{msg}");
+
+    let mut b = std::mem::MaybeUninit::<CedarImageBuffer>::zeroed();
+    let code =
+        unsafe { cedar_session_render(s, doc.as_ptr(), 0, 8, false, ptr::null(), b.as_mut_ptr(), ptr::null_mut()) };
+    assert_eq!(code, CEDAR_OK);
+    let vista = unsafe { b.assume_init() };
+    let v = leer(&doc, 0.5, 0.5).unwrap();
+    assert!(v["punto"]["srgb"].as_array().unwrap().len() == 3 && v["punto"]["lab"][0].as_f64().unwrap() > 0.0, "{v}");
+    assert!(v["densidad"].is_null(), "una digital no tiene densidad: {v}");
+    assert_eq!(leer(&doc, 1.5, 0.5).unwrap_err().0, CEDAR_ERR_INVALID_EDIT);
+
+    let medidor = |clase: u32| {
+        let (mut b, mut e) = (std::mem::MaybeUninit::<CedarImageBuffer>::zeroed(), ptr::null_mut());
+        let code = unsafe { cedar_session_scope(s, doc.as_ptr(), clase, b.as_mut_ptr(), &mut e) };
+        if code == CEDAR_OK { Ok(unsafe { b.assume_init() }) } else { Err(error_de(code, e)) }
+    };
+    for (clase, w, h) in [(CEDAR_SCOPE_WAVEFORM, 396, 256), (CEDAR_SCOPE_VECTORSCOPE, 160, 160)] {
+        let m = medidor(clase).unwrap();
+        assert_eq!((m.width, m.height, m.channels, m.bits_per_component), (w, h, 4, 8));
+        let px = unsafe { std::slice::from_raw_parts(m.data, m.len) };
+        assert!(px.chunks(4).any(|p| p[..3] != px[..3]), "el medidor {clase} sale liso");
+        assert!(m.icc_len > 0);
+        unsafe { cedar_buffer_free(m.owner) };
+    }
+    assert_eq!(medidor(2).err().unwrap().0, CEDAR_ERR_INVALID_ARGUMENT);
+    // El histograma en L*a*b* (T095), de lo mismo; y sin documento, por qué no.
+    let mut j = ptr::null_mut();
+    assert_eq!(unsafe { cedar_session_lab_histogram_json(s, doc.as_ptr(), &mut j, ptr::null_mut()) }, CEDAR_OK);
+    let lab: serde_json::Value = serde_json::from_str(&take(j)).unwrap();
+    for (eje, casillas) in [("l", 101), ("a", 256), ("b", 256)] {
+        let v: Vec<u64> = serde_json::from_value(lab[eje].clone()).unwrap();
+        assert_eq!((v.len(), v.iter().sum::<u64>()), (casillas, lab["total"].as_u64().unwrap()), "{eje}");
+    }
+    let mut e = ptr::null_mut();
+    let code = unsafe { cedar_session_lab_histogram_json(s, ptr::null(), &mut j, &mut e) };
+    assert_eq!(error_de(code, e).0, CEDAR_ERR_INVALID_ARGUMENT);
+    unsafe { cedar_buffer_free(vista.owner) };
+    // Con la vista ya soltada, tampoco.
+    assert_eq!(leer(&doc, 0.5, 0.5).unwrap_err().0, CEDAR_ERR_INVALID_EDIT);
+
+    let mut j = ptr::null_mut();
+    assert_eq!(unsafe { cedar_scope_guides_json(&mut j, ptr::null_mut()) }, CEDAR_OK);
+    let g: serde_json::Value = serde_json::from_str(&take(j)).unwrap();
+    assert_eq!((g["colores"].as_array().unwrap().len(), g["canales"].as_array().unwrap().len()), (6, 3));
+
+    let toma = |s: *mut CedarSession| {
+        let mut j = ptr::null_mut();
+        assert_eq!(unsafe { cedar_session_shot_json(s, ptr::null(), &mut j, ptr::null_mut()) }, CEDAR_OK);
+        serde_json::from_str::<serde_json::Value>(&take(j)).unwrap()
+    };
+    let sin = toma(s);
+    assert!(sin["camara"].is_null() && sin["ubicacion"] == false, "{sin}");
+    unsafe { cedar_session_free(s) };
+    let s = open(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/meta_camara.jpg")));
+    let con = toma(s);
+    assert!(con["camara"] == "Nikon FM2" && con["iso"] == 400 && con["ubicacion"] == true, "{con}");
+    assert!(!con.to_string().contains("40.4"), "la ubicación no sale: {con}");
+    // Con lo escrito a mano (T018), lo suyo manda; lo que no se entiende, error y nada escrito.
+    let escrita = |info: &str| {
+        let (mut j, mut e) = (ptr::null_mut(), ptr::null_mut());
+        let info = CString::new(info).unwrap();
+        let code = unsafe { cedar_session_shot_json(s, info.as_ptr(), &mut j, &mut e) };
+        if code == CEDAR_OK {
+            Ok(serde_json::from_str::<serde_json::Value>(&take(j)).unwrap())
+        } else {
+            Err(error_de(code, e))
+        }
+    };
+    assert_eq!(escrita("{}").unwrap(), con);
+    let suya = escrita(r#"{"title":" Playa ","captured":"1987"}"#).unwrap();
+    assert!(suya["titulo"] == "Playa" && suya["fecha"] == "1987" && suya["iso"] == 400, "{suya}");
+    assert_eq!(escrita(r#"{"lugar":"x"}"#).unwrap_err().0, CEDAR_ERR_INVALID_ARGUMENT);
+    assert!(escrita(r#"{"captured":"1987-02-31"}"#).unwrap_err().1.contains("1987-02-31"));
+    unsafe { cedar_session_free(s) };
 }

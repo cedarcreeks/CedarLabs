@@ -7,18 +7,20 @@ description = "El revelado de CedarLabs: el documento v2 (interpretación del ma
 [dependencies]
 cedar-engine = { path = "../cedar-engine" }
 # Lightcraft (MIT o Apache-2.0), fijado a un commit: subirlo es un cambio con su diferencial (DT020).
-lightcraft-color = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
-lightcraft-develop = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
+lightcraft-color = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
+lightcraft-develop = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
 # El recorte (I13.5, DT044): ya entraba por `develop`; se nombra para usar sus asas y su caja sin código nuevo.
-lightcraft-geom = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
+lightcraft-geom = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
 # Metadatos (EXIF, XMP, IPTC) al exportar (I12): ya entraba por `pipeline` → `raw`; no trae código nuevo de terceros.
-lightcraft-meta = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
+lightcraft-meta = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
 # La vista por la GPU (I13.6, F2, DT051): wgpu sobre Metal, el gemelo de la CPU que Lightcraft compara con ella en sus
 # tests. Medido en `banco_gpu` antes de entrar: la misma imagen (media < 0,001, máximo 1 nivel de 8 bits) y de 3 a 35 veces
 # más rápida a 12 MP; sin ella A8 no cabe (el grano, 450 ms por paso en la CPU). Trae wgpu (MIT o Apache-2.0).
-lightcraft-gpu = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
-lightcraft-pipeline = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
-lightcraft-raster = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
+lightcraft-gpu = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
+lightcraft-pipeline = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
+lightcraft-raster = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
+# Leer los RAW de una cámara (T067, DT091): ya entraba por `pipeline`; no trae código nuevo de terceros.
+lightcraft-raw = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }
 # Las plantillas de nombre de Lightcraft (I13.4, X8, DT042): su crate, MIT o Apache-2.0, sin más dependencia que `serde`,
 # en el commit de craft-libs que fija el Lightcraft de arriba (su Cargo.lock).
 craft-naming = { git = "https://github.com/storytold/craft-libs", rev = "5f82a8131760d1ba737aa519436e14e346518ec3" }
@@ -38,4 +40,4 @@ tiff = "0.11.3"
 proptest = "1.12.0"
 # Las escenas de demostración de Lightcraft (MIT o Apache-2.0, en el mismo commit), sólo para el test de G4 (DT048): su
 # imagen sale de código y no de un decodificador, así que su `Session` y el port reciben los mismos píxeles al bit.
-lightcraft-scenes = { git = "https://github.com/storytold/lightcraft", rev = "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023" }
+lightcraft-scenes = { git = "https://github.com/storytold/lightcraft", rev = "3fce8cc399e982319f362c7d819221fd1b379562" }

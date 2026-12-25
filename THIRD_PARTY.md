@@ -6,16 +6,18 @@ que enlaza (`Contents/Resources/LICENSES.txt`, lo junta `scripts/licencias.py --
 
 ## Lightcraft (el revelado, DT020)
 
-- [storytold/lightcraft](https://github.com/storytold/lightcraft), fijado a `8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023`.
+- [storytold/lightcraft](https://github.com/storytold/lightcraft), fijado a `3fce8cc399e982319f362c7d819221fd1b379562` (su versión 0.24.0).
   Copyright (c) 2026 ArtCraft Team and the LightCraft contributors. MIT o Apache-2.0, a elección
   (`third_party/lightcraft/`).
 - Crates que se enlazan: `lightcraft-color`, `-develop`, `-film`, `-geom`, `-inpaint`, `-meta`, `-pipeline`, `-raster` y `-raw`;
   desde I13.6 (DT051), `-gpu` (la tubería en wgpu sobre Metal), que trae `-faces` (sólo código: carga un `.onnx` de una ruta
   cuando se le pide, no lleva pesos, y CedarLabs no lo llama).
   **`lightcraft-gpu` va como copia modificada** (I13.6, T038, DT059) en `engine/vendor/lightcraft-gpu/`: su `src/` de la rev
-  fijada más `CEDARLABS.patch` (el modelo de ruido calculado antes y la difusión de la reducción de ruido de color en un
-  pase), con sus licencias y su `NOTICE`; los cambios llevan en el código «CedarLabs (T038)» y están descritos en su
+  fijada más `CEDARLABS.patch` (el modelo de ruido calculado antes, la difusión de la reducción de ruido de color en un
+  pase, lo pintado con el pincel guardado entre vistas, el rango de color y el color por punto sin el grano, y las fotos ya reveladas como salían: T073, DT128), con sus licencias y su `NOTICE`; los cambios llevan en el código «CedarLabs» y su tarea y están descritos en su
   `ORIGEN.md` (Apache-2.0 §4b). `scripts/comprobar_vendor.sh` comprueba que la copia sea eso y nada más.
+  Igual, con sus licencias, su `ORIGEN.md` y su parche: **`lightcraft-pipeline`** (T072, DT101: un rango de color mide también
+  la foto sin el grano; T073, DT128: las fotos ya reveladas, como salían) en `engine/vendor/lightcraft-pipeline/`.
   Sólo en las pruebas (no entra en la app): `lightcraft-scenes`, sus escenas sintéticas, como entrada idéntica al bit para
   juzgar el «Auto» y la perspectiva (I13.5, G4, DT048).
   Según su `NOTICE`, `lightcraft-raw` lleva matrices de color de cámara derivadas de
@@ -27,6 +29,9 @@ que enlaza (`Contents/Resources/LICENSES.txt`, lo junta `scripts/licencias.py --
 - Portado como datos (no se enlaza su crate `engine`): los 41 presets de fábrica de `crates/engine/src/presets.rs`
   (`builtin()`), tal cual, en `engine/crates/cedar-develop/src/presets.rs` (I13.2, DT032); un test los compara con el código
   de la rev fijada.
+- Portado como código (T067, DT091): el orden y las cuentas de `load_bytes_now` (`crates/engine/src/files/load.rs`) y su
+  reconstrucción de las luces quemadas, en `engine/crates/cedar-develop/src/raw.rs`, sobre su `lightcraft-raw` y su
+  `lightcraft-color`, que se enlazan.
 - Portado como código (I13.4, DT037): `Resize` de `crates/engine/src/export/options.rs` y el enfoque de salida
   (`output_sharpen`, de `crates/engine/src/export/encoding.rs`), en `engine/crates/cedar-develop/src/salida.rs`, con su
   atribución; lo juzga una tabla escrita por el propio Lightcraft (`engine/herramientas/oraculo_lightcraft`, una herramienta de

@@ -318,7 +318,7 @@ fn x5_un_fallo_no_para_el_lote() {
 #[test]
 fn x5_los_nombres_son_los_de_lightcraft() {
     let t: Value = serde_json::from_slice(&std::fs::read(fx("oraculo_nombres.json")).unwrap()).unwrap();
-    assert_eq!(t["lightcraft"], "8bafed2d3c1555b7fff7252e3ae15ff5ef5ee023");
+    assert_eq!(t["lightcraft"], cedar_develop::ORACULO_REV);
     let dispositivo = |original: &str| {
         let base = original.split('.').next().unwrap_or("").to_uppercase();
         matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")

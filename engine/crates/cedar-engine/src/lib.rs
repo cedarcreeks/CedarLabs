@@ -36,6 +36,8 @@ pub enum Error {
     WouldOverwriteOriginal(String),
     Encode(String),
     Library(String),
+    /// La biblioteca está dañada, o no es una biblioteca: no se ha tocado, y hay copias que recuperar (T090).
+    LibraryDamaged(String),
     Internal(String),
 }
 
@@ -52,6 +54,8 @@ impl Error {
             Error::WouldOverwriteOriginal(_) => 7,
             Error::Encode(_) => 8,
             Error::Library(_) => 9,
+            // El 10 es de la frontera (`CEDAR_ERR_INVALID_ARGUMENT`).
+            Error::LibraryDamaged(_) => 11,
             Error::Internal(_) => 99,
         }
     }
@@ -69,6 +73,7 @@ impl fmt::Display for Error {
             Error::WouldOverwriteOriginal(m) => write!(f, "se negó a sobrescribir un original: {m}"),
             Error::Encode(m) => write!(f, "no se pudo codificar la imagen: {m}"),
             Error::Library(m) => write!(f, "error de la biblioteca: {m}"),
+            Error::LibraryDamaged(m) => write!(f, "la biblioteca está dañada: {m}"),
             Error::Internal(m) => write!(f, "error interno: {m}"),
         }
     }
@@ -78,8 +83,31 @@ impl std::error::Error for Error {}
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        Error::Io(e.to_string())
+        Error::Io(motivo(&e))
     }
+}
+
+/// Lo que dice [`motivo`] de un nombre con un carácter que el disco no conoce: con otro nombre se puede.
+pub const CARACTER_NO_ADMITIDO: &str = "el nombre lleva un carácter que ese disco no admite";
+
+/// Por qué no se pudo leer o escribir, dicho para quien usa la app. Lo que no se conoce, como lo dice el sistema.
+pub fn motivo(e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    if cfg!(target_os = "macos") && e.raw_os_error() == Some(92) {
+        return CARACTER_NO_ADMITIDO.into();
+    }
+    match e.kind() {
+        K::StorageFull => "no queda sitio en el disco",
+        K::QuotaExceeded => "no queda sitio en tu parte del disco",
+        K::PermissionDenied => "no hay permiso",
+        K::ReadOnlyFilesystem => "en ese disco sólo se puede leer",
+        K::InvalidFilename => "el nombre es demasiado largo o ese disco no lo admite",
+        K::NotFound => "no está",
+        K::IsADirectory => "ahí hay una carpeta con ese nombre",
+        K::NotADirectory | K::AlreadyExists => "ahí hay un fichero con ese nombre, y tendría que ser una carpeta",
+        _ => return e.to_string(),
+    }
+    .into()
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

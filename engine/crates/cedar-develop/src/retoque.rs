@@ -313,10 +313,28 @@ fn elegir_origen(foto: &Rgb32f, t: &[(f32, f32)], r: f32, ocupado: &[(Vec<(f32, 
     let (x0, x1) = t.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
     let (y0, y1) = t.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
     let (mut contorno, mut interior) = (Vec::new(), Vec::new());
-    for y in (y0 - ancho).floor() as i32..=(y1 + ancho).ceil() as i32 {
-        for x in (x0 - ancho).floor() as i32..=(x1 + ancho).ceil() as i32 {
+    // Lo que hay de cada píxel al trazo, mirando cada tramo sólo donde alcanza: en una raya larga, casi toda la zona está lejos de
+    // casi todos, y con todos contra todos un garabato fino tardaba medio minuto (T090).
+    let (ox, oy) = ((x0 - ancho).floor() as i32, (y0 - ancho).floor() as i32);
+    let (nx, ny) = ((x1 + ancho).ceil() as i32 - ox + 1, (y1 + ancho).ceil() as i32 - oy + 1);
+    let mut lejos = vec![f32::INFINITY; nx as usize * ny as usize];
+    for tramo in tramos(t) {
+        let (a, b) = (tramo[0], tramo[tramo.len() - 1]);
+        let entre = |a: f32, b: f32, o: i32, n: i32| {
+            let desde = (a.min(b) - ancho).floor() as i32 - o;
+            desde.max(0)..((a.max(b) + ancho).ceil() as i32 - o + 1).min(n)
+        };
+        for y in entre(a.1, b.1, oy, ny) {
+            for x in entre(a.0, b.0, ox, nx) {
+                let l = &mut lejos[(y * nx + x) as usize];
+                *l = l.min(al_trazo(((x + ox) as f32 + 0.5, (y + oy) as f32 + 0.5), tramo));
+            }
+        }
+    }
+    for y in oy..oy + ny {
+        for x in ox..ox + nx {
             let q = (x as f32 + 0.5, y as f32 + 0.5);
-            let l = al_trazo(q, t);
+            let l = lejos[((y - oy) * nx + x - ox) as usize];
             if l <= r {
                 interior.push((x, y));
             } else if l <= ancho && q.0 >= 0.0 && q.1 >= 0.0 && q.0 < w && q.1 < h {
@@ -336,6 +354,7 @@ fn elegir_origen(foto: &Rgb32f, t: &[(f32, f32)], r: f32, ocupado: &[(Vec<(f32, 
             p.iter().any(|p| p.0 > x0 - l && p.0 < x1 + l && p.1 > y0 - l && p.1 < y1 + l)
         })
         .collect();
+    let ocupa: Vec<Ocupado> = cerca.iter().map(|(q, rr)| Ocupado::nuevo(q, r + rr)).collect();
     let borde: Vec<[f32; 3]> = contorno.iter().map(|&(x, y)| en(x, y)).collect();
     let mut mejor: Option<(f32, (f32, f32))> = None;
     for anillo in [2.2f32, 3.0, 4.0, 5.5] {
@@ -346,7 +365,7 @@ fn elegir_origen(foto: &Rgb32f, t: &[(f32, f32)], r: f32, ocupado: &[(Vec<(f32, 
                 continue;
             }
             let (ix, iy) = (dx as i32, dy as i32);
-            let sucio = t.iter().any(|p| cerca.iter().any(|(q, rr)| al_trazo((p.0 + dx, p.1 + dy), q) < r + rr));
+            let sucio = t.iter().any(|p| ocupa.iter().any(|o| o.toca((p.0 + dx, p.1 + dy))));
             if sucio {
                 continue;
             }
@@ -376,4 +395,181 @@ fn elegir_origen(foto: &Rgb32f, t: &[(f32, f32)], r: f32, ocupado: &[(Vec<(f32, 
         }
     }
     mejor.map(|(_, o)| o)
+}
+
+/// Los tramos de un trazo, de dos en dos puntos; el de un clic es el punto solo.
+fn tramos(t: &[(f32, f32)]) -> impl Iterator<Item = &[(f32, f32)]> {
+    t.windows(2.min(t.len()))
+}
+
+/// Un trazo repartido en casillas, para saber si un punto cae a menos de `alcance` sin mirar todos sus tramos.
+struct Ocupado<'a> {
+    trazo: &'a [(f32, f32)],
+    alcance: f32,
+    esquina: (f32, f32),
+    ancho: usize,
+    lado: f32,
+    casillas: Vec<Vec<u32>>,
+}
+
+impl<'a> Ocupado<'a> {
+    fn nuevo(trazo: &'a [(f32, f32)], alcance: f32) -> Self {
+        let (mut a, mut b) = (trazo[0], trazo[0]);
+        for p in trazo {
+            a = (a.0.min(p.0), a.1.min(p.1));
+            b = (b.0.max(p.0), b.1.max(p.1));
+        }
+        let esquina = (a.0 - alcance, a.1 - alcance);
+        let (w, h) = (b.0 - a.0 + 2.0 * alcance, b.1 - a.1 + 2.0 * alcance);
+        // con 64 por lado, un trazo por toda la foto cabe de sobra
+        let lado = alcance.max(w.max(h) / 64.0).max(1.0);
+        let (ancho, alto) = ((w / lado) as usize + 1, (h / lado) as usize + 1);
+        let mut casillas = vec![Vec::new(); ancho * alto];
+        for (i, s) in tramos(trazo).enumerate() {
+            let (p, q) = (s[0], s[s.len() - 1]);
+            let entre = |p: f32, q: f32, o: f32, n: usize| {
+                let k = |v: f32| ((v - o) / lado).max(0.0) as usize;
+                k(p.min(q) - alcance)..=k(p.max(q) + alcance).min(n - 1)
+            };
+            for y in entre(p.1, q.1, esquina.1, alto) {
+                for x in entre(p.0, q.0, esquina.0, ancho) {
+                    casillas[y * ancho + x].push(i as u32);
+                }
+            }
+        }
+        Ocupado { trazo, alcance, esquina, ancho, lado, casillas }
+    }
+
+    fn toca(&self, p: (f32, f32)) -> bool {
+        let (x, y) = ((p.0 - self.esquina.0) / self.lado, (p.1 - self.esquina.1) / self.lado);
+        if x < 0.0 || y < 0.0 || x as usize >= self.ancho {
+            return false;
+        }
+        let n = 2.min(self.trazo.len());
+        self.casillas
+            .get(y as usize * self.ancho + x as usize)
+            .is_some_and(|c| c.iter().any(|&i| al_trazo(p, &self.trazo[i as usize..i as usize + n]) < self.alcance))
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use proptest::prelude::*;
+
+    use super::{Rgb32f, al_trazo, elegir_origen as rapida};
+
+    /// La de antes de T090, todos los píxeles contra todos los tramos: lenta y a la vista correcta.
+    fn elegir_origen(
+        foto: &Rgb32f,
+        t: &[(f32, f32)],
+        r: f32,
+        ocupado: &[(Vec<(f32, f32)>, f32)],
+    ) -> Option<(f32, f32)> {
+        let (w, h) = (foto.width as f32, foto.height as f32);
+        let ancho = r + (0.5 * r).max(2.0);
+        let (x0, x1) = t.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
+        let (y0, y1) = t.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
+        let (mut contorno, mut interior) = (Vec::new(), Vec::new());
+        for y in (y0 - ancho).floor() as i32..=(y1 + ancho).ceil() as i32 {
+            for x in (x0 - ancho).floor() as i32..=(x1 + ancho).ceil() as i32 {
+                let q = (x as f32 + 0.5, y as f32 + 0.5);
+                let l = al_trazo(q, t);
+                if l <= r {
+                    interior.push((x, y));
+                } else if l <= ancho && q.0 >= 0.0 && q.1 >= 0.0 && q.0 < w && q.1 < h {
+                    contorno.push((x, y));
+                }
+            }
+        }
+        if contorno.is_empty() || interior.is_empty() {
+            return None;
+        }
+        // la cuenta, en una escala parecida a la que se ve
+        let en = |x: i32, y: i32| foto.get_clamped(x as isize, y as isize).map(|v| v.max(0.0).sqrt());
+        let cerca: Vec<&(Vec<(f32, f32)>, f32)> = ocupado
+            .iter()
+            .filter(|(p, rr)| {
+                let l = 6.0 * r + rr;
+                p.iter().any(|p| p.0 > x0 - l && p.0 < x1 + l && p.1 > y0 - l && p.1 < y1 + l)
+            })
+            .collect();
+        let borde: Vec<[f32; 3]> = contorno.iter().map(|&(x, y)| en(x, y)).collect();
+        let mut mejor: Option<(f32, (f32, f32))> = None;
+        for anillo in [2.2f32, 3.0, 4.0, 5.5] {
+            for k in 0..16 {
+                let a = k as f32 / 16.0 * std::f32::consts::TAU;
+                let (dx, dy) = ((a.cos() * r * anillo).round(), (a.sin() * r * anillo).round());
+                if x0 + dx < ancho || y0 + dy < ancho || x1 + dx + ancho >= w || y1 + dy + ancho >= h {
+                    continue;
+                }
+                let (ix, iy) = (dx as i32, dy as i32);
+                let sucio = t.iter().any(|p| cerca.iter().any(|(q, rr)| al_trazo((p.0 + dx, p.1 + dy), q) < r + rr));
+                if sucio {
+                    continue;
+                }
+                let mut suma = 0.0;
+                let mut media = [0.0f32; 3];
+                for (&(x, y), b) in contorno.iter().zip(&borde) {
+                    let v = en(x + ix, y + iy);
+                    (0..3).for_each(|c| {
+                        suma += (v[c] - b[c]).powi(2);
+                        media[c] += v[c];
+                    });
+                }
+                let n = contorno.len() as f32;
+                let parecido = suma / n;
+                let dentro = interior
+                    .iter()
+                    .map(|&(x, y)| {
+                        let v = en(x + ix, y + iy);
+                        (0..3).map(|c| (v[c] - media[c] / n).powi(2)).sum::<f32>()
+                    })
+                    .sum::<f32>()
+                    / interior.len() as f32;
+                let coste = parecido + 0.5 * dentro;
+                if mejor.is_none_or(|(m, _)| coste < m) {
+                    mejor = Some((coste, (dx, dy)));
+                }
+            }
+        }
+        mejor.map(|(_, o)| o)
+    }
+
+    fn foto(w: usize, h: usize) -> Rgb32f {
+        let mut f = Rgb32f::new(w, h);
+        for (i, p) in f.data.iter_mut().enumerate() {
+            let k = (i as u32).wrapping_mul(2_654_435_761) >> 24;
+            *p = [k as f32 / 255.0, (i % w) as f32 / w as f32, (i / w) as f32 / h as f32];
+        }
+        f
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(400))]
+
+        /// Mirar sólo lo que hay cerca de cada tramo elige el mismo sitio que mirarlo todo.
+        #[test]
+        fn el_origen_es_el_de_mirarlo_todo(
+            trazos in prop::collection::vec(
+                (prop::collection::vec((-20.0f32..200.0, -20.0f32..140.0), 1..9), 0.5f32..22.0), 1..5),
+        ) {
+            let f = foto(180, 120);
+            for (t, r) in &trazos {
+                prop_assert_eq!(rapida(&f, t, *r, &trazos), elegir_origen(&f, t, *r, &trazos));
+            }
+        }
+    }
+
+    /// Un garabato fino por toda la foto tardaba 33 s, con la ventana parada (T090).
+    #[test]
+    fn un_garabato_no_se_eterniza() {
+        let f = foto(2520, 1680);
+        let t: Vec<(f32, f32)> = (0..4800)
+            .map(|i| (i as f32 * 3.15 % 5040.0, i as f32 * 0.35))
+            .map(|(x, y)| (if x > 2520.0 { 5040.0 - x } else { x }, y))
+            .collect();
+        let antes = std::time::Instant::now();
+        rapida(&f, &t, 12.6, &[(t.clone(), 12.6)]);
+        assert!(antes.elapsed().as_secs() < 5, "{:?}", antes.elapsed());
+    }
 }

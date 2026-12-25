@@ -6,8 +6,8 @@ import SwiftUI
 
 /// Las fotos de una Fujifilm X por la wifi de la cámara (T059, DT087), con la vista de Fujilink (`FujilinkUI`, el mismo autor), en
 /// la primera pestaña (T066, DT090).
-/// Lo que se le puede decir a la cámara es la lista cerrada de Fujilink, sólo de lectura: aquí no se le habla. Cada JPEG que
-/// llega entra en la biblioteca; los RAW y los vídeos se quedan en la carpeta, porque CedarLabs no los abre todavía.
+/// Lo que se le puede decir a la cámara es la lista cerrada de Fujilink, sólo de lectura: aquí no se le habla. Cada foto que
+/// llega, JPEG o RAF (T067), entra en la biblioteca; los vídeos se quedan en la carpeta, porque CedarLabs no los abre.
 @Observable
 @MainActor
 final class FotosDeLaCamara {
@@ -24,9 +24,9 @@ final class FotosDeLaCamara {
     var resumen: String {
         var l: [String] = []
         if entradas > 0 { l.append(entradas == 1 ? "1 en la biblioteca" : "\(entradas) en la biblioteca") }
-        if enLaCarpeta > 0 { l.append("\(enLaCarpeta) sólo en la carpeta (RAW o vídeo)") }
+        if enLaCarpeta > 0 { l.append("\(enLaCarpeta) sólo en la carpeta (vídeo)") }
         if !fallos.isEmpty { l.append("\(fallos.count) no entraron en la biblioteca") }
-        return l.isEmpty ? "Cada JPEG entra en la biblioteca al copiarse; los RAW y los vídeos, sólo en la carpeta." : l.joined(separator: " · ")
+        return l.isEmpty ? "Cada foto entra en la biblioteca al copiarse; los vídeos, sólo en la carpeta." : l.joined(separator: " · ")
     }
 }
 
@@ -56,7 +56,7 @@ extension Modelo {
     }
 
     private func llegaDeLaCamara(_ u: URL) {
-        guard ["jpg", "jpeg"].contains(u.pathExtension.lowercased()) else {
+        guard ["jpg", "jpeg", "raf"].contains(u.pathExtension.lowercased()) else {
             camara.enLaCarpeta += 1
             return
         }
@@ -68,6 +68,7 @@ extension Modelo {
                 let s = try await Revelador.abrir(u.path)
                 let foto = try b.anadir(s, carrete: carrete)
                 recargarBiblioteca()
+                entran([foto])
                 miniatura(de: foto, sesion: s)
                 camara.entradas += 1
             } catch { camara.fallos.append("\(u.lastPathComponent): \(error)") }
